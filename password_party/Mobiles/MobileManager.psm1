@@ -770,6 +770,23 @@ function Get-DeploymentTaskSelection {
 }
 
 function Set-MobileConfig {
+<#
+.SYNOPSIS
+Apply configuration overrides and recompute derived paths.
+.DESCRIPTION
+Direct module calls use module defaults until you apply overrides. Mobiles.ps1 and
+Initialize-Mobiles.ps1 load cfg.psd1 automatically, then apply their ConfigOverride.
+Use this command to apply a site file when calling functions directly. DeploymentTasks
+overrides replace the whole task plan; provide every platform/phase dictionary.
+.PARAMETER Overrides
+Hashtable of supported configuration keys. Unknown keys and invalid task plans are rejected.
+.EXAMPLE
+Set-MobileConfig -Overrides (Import-PowerShellDataFile .\cfg.psd1)
+Apply the site file for direct module use.
+.EXAMPLE
+Set-MobileConfig -Overrides @{ nfsHomeRoot = 'C:\MobileAdmin' }
+Recompute descendant paths unless explicitly overridden.
+#>
     [CmdletBinding()]
     param([Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Overrides)
 
@@ -958,6 +975,32 @@ function New-RemoteKeytabBase64 {
 #region Group Policy
 
 function Set-MobileGpoPermission {
+<#
+.SYNOPSIS
+Grant or remove user read/apply access to the configured GPO.
+.DESCRIPTION
+Changes AD permissions, not GPO script content. -Add uses expanded user base names;
+-Remove uses users explicitly listed in the mobile. -Remove -Force is broader: it
+removes non-protected read/apply entries regardless of mobile membership, retaining
+the implementation's protected administrative/system entries. It does not republish
+policy files or force endpoint Group Policy refresh.
+.PARAMETER MobileName
+Definition supplying the target users.
+.PARAMETER GpoID
+GPO identifier; normally set through configuration.
+.PARAMETER Add
+Grant read/apply access. Mutually exclusive with Remove.
+.PARAMETER Remove
+Remove read/apply access for definition users.
+.PARAMETER Force
+Only with Remove: broadly remove non-protected read/apply entries. Review existing GPO security first.
+.EXAMPLE
+Set-MobileGpoPermission -MobileName Tmobile -Add
+Grant access.
+.EXAMPLE
+Set-MobileGpoPermission -MobileName Tmobile -Remove
+Remove this definition's user access without the broader Force operation.
+#>
     [CmdletBinding(DefaultParameterSetName = 'Add')]
     param(
         [Parameter(Mandatory = $true, Position = 0)]
@@ -1172,6 +1215,26 @@ function Assert-MobileEnvironment([switch]$Linux) {
 #region Mobile definitions
 
 function Get-MobileData {
+<#
+.SYNOPSIS
+Read mobile definitions and expand configured account roles.
+.DESCRIPTION
+Omit MobileName to enumerate available definitions/defaults. A named mobile returns
+Windows/Linux host lists, users and expanded local account roles. It does not contact
+hosts or create accounts. Returned account data can contain credential material;
+avoid exporting the complete object to a public log.
+.PARAMETER MobileName
+Definition name, or omit to enumerate mobiles.
+.PARAMETER defaultUserpath
+Configured default user-definition file.
+.PARAMETER mobileEntriesPath
+Directory containing mobile definitions.
+.PARAMETER fallbackPass
+Fallback account password used while expanding definitions; normally set through configuration.
+.EXAMPLE
+Get-MobileData -MobileName Tmobile | Select-Object Windows, Linux, MobileUsers
+Inspect hosts and definition users without displaying expanded credential fields.
+#>
     [CmdletBinding()]
     param(
         [Parameter(Position = 0)]
@@ -1329,6 +1392,22 @@ function Get-MobileData {
 }
 
 function Write-MobileFile {
+<#
+.SYNOPSIS
+Write or replace a mobile definition from an object.
+.DESCRIPTION
+Saves Windows/Linux host sections and CSV user rows under the given MobileName.
+An existing definition with that name is overwritten. This is a definition operation,
+not host provisioning. The destination directory must already exist.
+.PARAMETER newMobile
+Object with MobileName, WindowsComputers, LinuxComputers and Users. Each user has username, groups (semicolon-separated role tags) and fullname.
+.PARAMETER mobilesPath
+Destination directory; defaults to configured MobileEntries.
+.EXAMPLE
+$mobile = [pscustomobject]@{ MobileName='Tmobile'; WindowsComputers=@('WIN01'); LinuxComputers=@('LNX01'); Users=@([pscustomobject]@{ username='alice'; groups='priv'; fullname='Alice Example' }) }
+Write-MobileFile -newMobile $mobile
+Write a definition programmatically. Review the name before replacing an existing file.
+#>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -1371,6 +1450,17 @@ function Write-MobileFile {
 }
 
 function New-MobileDeployment {
+<#
+.SYNOPSIS
+Interactively create a mobile definition.
+.DESCRIPTION
+Prompts for a mobile name, AD computer matches, users and selectable roles, then writes a definition. It does not provision hosts. Requires the directory lookup/picker dependencies used by the site.
+.PARAMETER mobilePath
+Destination definition directory; defaults to configured MobileEntries.
+.EXAMPLE
+New-MobileDeployment
+Build and save a definition using the interactive selectors.
+#>
     [CmdletBinding()]
     param(
         [string]$mobilePath = $Script:Config.MobileEntries
@@ -1647,6 +1737,17 @@ function Format-MobileRunEvent {
 }
 
 function Show-MobileRunLog {
+<#
+.SYNOPSIS
+Display a readable deployment or scan audit log.
+.DESCRIPTION
+Reads .log files directly or expands .jsonl events, including nested actions and errors. This only reads saved results; it does not contact hosts or rerun tasks.
+.PARAMETER Path
+Path to an existing .log or .jsonl run file.
+.EXAMPLE
+Show-MobileRunLog -Path 'C:\Temp\.mobiles\.deployments\example.jsonl'
+Render structured audit events as readable text.
+#>
     [CmdletBinding()]
     param([Parameter(Mandatory, Position = 0)][string]$Path)
     if ([IO.Path]::GetExtension($Path) -eq '.log') {
@@ -3877,6 +3978,30 @@ function Get-MobileScanEvidence([string]$Platform, $Observation, $Options) {
 }
 
 function Invoke-MobileScan {
+<#
+.SYNOPSIS
+Start eligible AV scans or report running/latest scan results.
+.DESCRIPTION
+Uses Symantec on Windows and ClamAV on Linux. Scans run independently on endpoints;
+repeat the command for status. Definition age, scope and timeout come from Preflight
+configuration (default definition maximum age: 30 days). NFS mountpoints are excluded
+from Linux scans. SEP completion still requires review of the native AV logs.
+Scanning does not deploy users, configure SMB or leave the domain.
+.PARAMETER MobileName
+Definition whose Windows/Linux hosts should be scanned.
+.PARAMETER Rescan
+Request a fresh scan when idle instead of reusing completed results. Does not restart an active scan.
+.PARAMETER Force
+Bypass the definition-age gate for scan dispatch; stale definitions remain stale in readiness results.
+.PARAMETER PassThru
+Also return structured per-host records in addition to displaying/logging results.
+.EXAMPLE
+Invoke-MobileScan -MobileName Tmobile
+Start eligible scans or report current/latest status.
+.EXAMPLE
+Invoke-MobileScan -MobileName Tmobile -Rescan -Force -PassThru
+Request fresh scans despite the definition gate and capture structured results.
+#>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$MobileName,
@@ -4263,6 +4388,22 @@ function Format-DeploymentResults {
 }
 
 function Get-MobileOverview {
+<#
+.SYNOPSIS
+Display a mobile overview or query host telemetry.
+.DESCRIPTION
+Omit MobileName to list available mobiles. -Full queries Windows/Linux telemetry; it does not initialize setup, deploy accounts or start AV scans.
+.PARAMETER MobileName
+Definition to display; omit to list mobiles.
+.PARAMETER Full
+Query live hosts and display separate Windows/Linux telemetry.
+.EXAMPLE
+Get-MobileOverview
+List definitions.
+.EXAMPLE
+Get-MobileOverview Tmobile -Full
+Query host telemetry for this definition.
+#>
     [CmdletBinding()]
     param(
         [Parameter(Position = 0)]
@@ -4418,6 +4559,42 @@ function ConvertFrom-LinuxDeploymentResult([array]$Results) {
 }
 
 function Register-MobileDeployment {
+<#
+.SYNOPSIS
+Prepare a mobile for check-out, optionally leaving the domain.
+.DESCRIPTION
+Creates/updates selected accounts, groups and tasks, runs check-out hooks and writes
+.log/.jsonl audit files. Initialization prerequisites must already exist. Without
+-Disjoin, hosts stay joined. Failed Windows hosts do not prevent Linux deployment;
+the overall run remains failed, and each host blocks its own departure after failures.
+SMB is optional and uses the existing boot task, not an extra service. Read SMB.md
+for reboot, static addressing and return-workflow limits; KEYTAB.md documents known
+limitations in the current Centrify keytab departure fragment.
+.PARAMETER MobileName
+Registered definition to deploy.
+.PARAMETER Disjoin
+Request domain departure after successful local preparation/account verification.
+.PARAMETER SmbHost
+One Windows computer in the definition to mount from Linux. Blank/omitted skips SMB; every Windows member is prepared for sharing when enabled.
+.PARAMETER LinuxDisjoinKeytab
+BASE64 CONTENT of a keytab, not its filename. Used only with Disjoin and Linux targets.
+.PARAMETER DomainPrincipal
+Principal for keytab generation; prompted if omitted when generation is needed.
+.PARAMETER DomainKeyVersion
+Current account key version for generation; prompted if not supplied.
+.PARAMETER defaultPin
+BitLocker PIN/password used for the selected protector; normally supplied through encryptionPin configuration.
+.EXAMPLE
+Register-MobileDeployment -MobileName Tmobile
+Prepare users/tasks without domain departure.
+.EXAMPLE
+Register-MobileDeployment -MobileName Tmobile -Disjoin -SmbHost WIN01
+Request departure and select the storage host.
+.EXAMPLE
+$keytab = [Convert]::ToBase64String([IO.File]::ReadAllBytes('C:\Secure\leave.keytab'))
+Register-MobileDeployment Tmobile -Disjoin -LinuxDisjoinKeytab $keytab
+Supply an existing keytab rather than generating one. Validate the Centrify workflow described in KEYTAB.md first.
+#>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true, Position = 0)]
@@ -4546,6 +4723,22 @@ function Register-MobileDeployment {
 }
 
 function Unregister-Deployment {
+<#
+.SYNOPSIS
+Run mobile check-in hooks and cleanup.
+.DESCRIPTION
+Removes managed tasks/accounts and optionally archives home data. Hook failures block
+built-in cleanup on that host. Restores a saved Linux mobile boot selection when present.
+This is not an AD rejoin command; DHCP restoration and full SMB rollback are not automated.
+Audit paths are printed at completion. Archive behavior is platform-specific.
+.PARAMETER MobileName
+Definition whose hosts/accounts are being checked in.
+.PARAMETER archive
+Archive home data before account/home cleanup. Omitted means no archive is requested.
+.EXAMPLE
+Unregister-Deployment -MobileName Tmobile -Archive
+Check in with home-data archiving requested.
+#>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true, Position = 0)]

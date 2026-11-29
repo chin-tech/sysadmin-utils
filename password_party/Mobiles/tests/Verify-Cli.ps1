@@ -40,7 +40,7 @@ function Set-MobileConfig { param($Overrides) $script:configuration = $Overrides
         Assert (-not (Compare-Object @($Expected | Sort-Object) @($actual | Sort-Object))) "Unexpected completion for '$Arguments': $($actual -join ', ')"
     }
     # Exercise discovery before the first invocation: no module/config/site work is needed.
-    Assert-Completion '-' @('-Info','-RegisterDeployment','-UnRegisterDeployment','-Scan','-New','-GPO','-Name','-Full')
+    Assert-Completion '-' @('-Help','-Info','-RegisterDeployment','-UnRegisterDeployment','-Scan','-New','-GPO','-Name','-Full')
     Assert-Completion '-Scan fixture -' @('-Rescan','-Force')
     Assert-Completion '-RegisterDeployment fixture -' @('-SmbHost','-Disjoin','-LinuxDisjoinKeytab','-DomainPrincipal','-DomainKeyVersion')
     Assert-Completion '-UnRegisterDeployment fixture -' @('-Archive')
@@ -49,6 +49,15 @@ function Set-MobileConfig { param($Overrides) $script:configuration = $Overrides
     Assert (@(Get-ParameterCompletion '-New -').Count -eq 0) 'New offered unrelated parameters'
     Assert (-not (Get-Module MobileManager)) 'Tab completion imported the deployment module'
 
+    # Help must work even before module loading and with an invalid site configuration.
+    Set-Content (Join-Path $fixture 'cfg.psd1') 'THIS IS NOT A DATA FILE'
+    $help = & $cli -Help | Out-String -Width 160
+    Assert ($help.Contains('-RegisterDeployment') -and $help.Contains('-SmbHost') -and $help.Contains('-Archive')) 'CLI help omitted deployment options'
+    Assert ($help.Contains('Initialize-Mobiles.ps1 -DryRun') -and $help.Contains('BASE64 CONTENT')) 'CLI help omitted setup/keytab usage'
+    Assert (-not (Get-Module MobileManager)) 'Help imported the deployment module'
+    Assert (@(Get-ParameterCompletion '-Help -').Count -eq 0) 'Help offered unrelated options'
+    Assert-Rejected @{ Help=$true; Scan=$true; Name='fixture' }
+    '@{ Priority = "file"; OnlyFile = "retained" }' | Set-Content (Join-Path $fixture 'cfg.psd1')
     $result = & $cli
     Assert ($result.Command -eq 'Get-MobileOverview' -and -not $result.Options.MobileName) 'Default overview requires a mode switch or target'
     $result = & $cli fixture -Full

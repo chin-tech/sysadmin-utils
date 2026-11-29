@@ -7,6 +7,24 @@ account and configuration that will manage deployments. Routine mobile commands
 never invoke this setup script. Ordinary repeats preserve matching state; use
 -ForceGpoRefresh to back up and deliberately republish the managed GPO content.
 -DryRun displays resolved setup values and conditional actions without provisioning.
+
+.PARAMETER DryRun
+Show resolved setup values and conditional actions without provisioning or password prompts.
+A read-only AD lookup attempts to resolve GPO targets; unavailable discovery is reported.
+.PARAMETER ForceGpoRefresh
+Back up and deliberately republish managed GPO content, advancing its user revision.
+Does not recreate the GPO or rotate SSH keys/certificates. With DryRun, only previews this behavior.
+.PARAMETER ConfigOverride
+Override module defaults and cfg.psd1 for this invocation. Derived paths are recomputed.
+.EXAMPLE
+.\Initialize-Mobiles.ps1 -DryRun
+Preview resolved paths and planned actions before changing the environment.
+.EXAMPLE
+.\Initialize-Mobiles.ps1
+Create missing assets and repair changed managed content. Matching healthy state is preserved.
+.EXAMPLE
+.\Initialize-Mobiles.ps1 -DryRun -ForceGpoRefresh
+Preview backup and forced GPO publication. Omit DryRun only when ready to apply.
 #>
 [CmdletBinding()]
 param([hashtable]$ConfigOverride, [switch]$ForceGpoRefresh, [switch]$DryRun)
