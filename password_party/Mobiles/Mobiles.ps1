@@ -7,11 +7,14 @@ Run -New to define a mobile's users and Windows/Linux computers. Review it with
 hosts. Users submit passwords through the configured GPO logon workflow; check-out
 uses stored submissions where available and otherwise uses configured fallback credentials.
 Domain departure is opt-in through -Disjoin. Use -UnRegisterDeployment
-for check-in cleanup; it does not rejoin the domain or restore DHCP.
+for check-in cleanup; it does not rejoin the domain or restore DHCP. After any GPO
+access cleanup, -Remove deletes the finished mobile definition.
 
 Commands and their options:
   No command / -Info [Name]      Overview; -Full queries host telemetry.
   -New                          Interactive definition builder; no Name argument.
+  -Remove Name                  Delete only the saved definition; -WhatIf previews it.
+                                Complete check-in/GPO access cleanup first if needed.
   -Scan Name                    Start eligible scans or show running/latest results.
                                 -Rescan requests a new scan when idle.
                                 -Force permits scans despite stale/unknown definitions.
@@ -45,7 +48,7 @@ See SETUP.md, SCANS.md, SMB.md, KEYTAB.md and Scripts/README.md beside this scri
 .PARAMETER Help
 Display full local usage/examples without initialization or deployment.
 .PARAMETER Name
-Existing mobile name. Optional for the overview; required for scan, deployment and GPO modes.
+Existing mobile name. Optional for the overview; required for scan, deployment, removal and GPO modes.
 .PARAMETER Info
 Display definitions and account/host summaries. Add -Full to query host telemetry.
 .PARAMETER RegisterDeployment
@@ -56,6 +59,8 @@ Check in the named mobile and remove managed accounts/tasks. Add -Archive to ret
 Run/status AV scans independently of check-out. Definition age and scope come from the Preflight configuration.
 .PARAMETER New
 Interactively select users and computers, then save a mobile definition.
+.PARAMETER Remove
+Delete the saved mobile definition. With -GPO, instead remove GPO access. Definition removal keeps hosts, credentials, archives and audit logs.
 .PARAMETER GPO
 Change GPO permissions with exactly one of -Add or -Remove. This does not publish the GPO scripts.
 .PARAMETER ConfigOverride
@@ -98,6 +103,9 @@ Run check-in hooks and cleanup, archiving home data. Rejoin/network restoration 
 .\Mobiles.ps1 -GPO Tmobile -Add
 Grant the mobile's users access to the configured GPO. Use -Remove for normal access removal.
 .EXAMPLE
+.\Mobiles.ps1 -Remove Tmobile -WhatIf
+Preview definition deletion. Omit WhatIf to delete it after completing any check-in and GPO cleanup.
+.EXAMPLE
 Import-Module .\MobileManager.psd1
 Show-MobileRunLog -Path 'C:\Temp\.mobiles\.deployments\example.jsonl'
 Read a saved run, including expanded host failures and action details.
@@ -126,6 +134,9 @@ param(
     [switch]$New,
     [Parameter(Mandatory, ParameterSetName = 'GPO')]
     [switch]$GPO,
+    [Parameter(Mandatory, ParameterSetName = 'RemoveMobile')]
+    [Parameter(ParameterSetName = 'GPO')]
+    [switch]$Remove,
 
     # Target. Only the overview can omit a name.
     [Parameter(Position = 0, ParameterSetName = 'Info')]
@@ -133,6 +144,7 @@ param(
     [Parameter(Mandatory, Position = 0, ParameterSetName = 'UnRegisterDeployment')]
     [Parameter(Mandatory, Position = 0, ParameterSetName = 'Scan')]
     [Parameter(Mandatory, Position = 0, ParameterSetName = 'GPO')]
+    [Parameter(Mandatory, Position = 0, ParameterSetName = 'RemoveMobile')]
     [string]$Name,
 
     # Explicitly callable, but kept out of the everyday completion menu.
@@ -144,7 +156,7 @@ dynamicparam {
     # Keep discovery local: completing a command must not import the module,
     # read site configuration, or contact endpoints.
     $mode = 'Info'
-    foreach ($command in @('Help', 'Info', 'RegisterDeployment', 'UnRegisterDeployment', 'Scan', 'New', 'GPO')) {
+    foreach ($command in @('Help', 'Info', 'RegisterDeployment', 'UnRegisterDeployment', 'Scan', 'New', 'GPO', 'Remove')) {
         if ($PSBoundParameters.ContainsKey($command)) { $mode = $command; break }
     }
     $options = switch ($mode) {
@@ -158,14 +170,15 @@ dynamicparam {
         } }
         'UnRegisterDeployment' { [ordered]@{ Archive = [switch] } }
         'Scan' { [ordered]@{ Rescan = [switch]; Force = [switch] } }
-        'GPO' { [ordered]@{ Add = [switch]; Remove = [switch]; Force = [switch] } }
+        'GPO' { [ordered]@{ Add = [switch]; Force = [switch] } }
+        'Remove' { [ordered]@{ WhatIf = [switch] } }
         default { [ordered]@{} }
     }
     $parameters = [System.Management.Automation.RuntimeDefinedParameterDictionary]::new()
     foreach ($option in $options.Keys) {
         $attributes = [System.Collections.ObjectModel.Collection[System.Attribute]]::new()
         $parameter = [System.Management.Automation.ParameterAttribute]::new()
-        $parameter.ParameterSetName = $mode
+        $parameter.ParameterSetName = if ($mode -eq 'Remove') { 'RemoveMobile' } else { $mode }
         $attributes.Add($parameter)
         $parameters.Add($option, [System.Management.Automation.RuntimeDefinedParameter]::new($option, $options[$option], $attributes))
     }
@@ -219,6 +232,11 @@ end {
         'GPO' {
             if ($PSBoundParameters.ContainsKey('Add')) { Set-MobileGpoPermission -MobileName $Name -Add @commandOptions }
             else { Set-MobileGpoPermission -MobileName $Name -Remove -Force:([bool]$PSBoundParameters['Force']) @commandOptions }
+        }
+        'RemoveMobile' {
+            if (-not $Remove) { return }
+            if ($PSBoundParameters.ContainsKey('WhatIf')) { $commandOptions.WhatIf = $PSBoundParameters['WhatIf'] }
+            Remove-MobileDeployment -MobileName $Name @commandOptions
         }
         'NewMobile' { New-MobileDeployment @commandOptions }
     }

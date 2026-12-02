@@ -24,6 +24,7 @@
         'Set-MobileGpoPermission',
         'Register-MobileDeployment',
         'UnRegister-Deployment',
+        'Remove-MobileDeployment',
         'New-MobileDeployment'
         'Write-MobileFile'
         'Set-MobileConfig'

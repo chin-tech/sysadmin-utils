@@ -1449,6 +1449,45 @@ Write a definition programmatically. Review the name before replacing an existin
     [System.IO.File]::WriteAllLines($outPath, $lines)
 }
 
+function Remove-MobileDeployment {
+<#
+.SYNOPSIS
+Delete a saved mobile definition after finalizing the deployment.
+.DESCRIPTION
+Removes only the named file from configured MobileEntries. It does not contact hosts,
+run check-in, remove GPO access, or delete credentials, archives or audit logs.
+Complete any Unregister-Deployment and Set-MobileGpoPermission -Remove work before
+removing the definition, since those commands need its user/host lists.
+.PARAMETER MobileName
+Existing mobile definition name. Wildcards and directory paths are not accepted.
+.PARAMETER mobileEntriesPath
+Definition directory; defaults to configured MobileEntries.
+.EXAMPLE
+Remove-MobileDeployment -MobileName Tmobile -WhatIf
+Preview the exact definition file that would be deleted.
+.EXAMPLE
+Remove-MobileDeployment -MobileName Tmobile
+Delete the saved definition; other deployment data and endpoint state are retained.
+#>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$MobileName,
+        [ValidateNotNullOrEmpty()][string]$mobileEntriesPath = $script:Config.MobileEntries
+    )
+    if ($MobileName -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_.-]*$' -or $MobileName.EndsWith('.')) {
+        throw 'Mobile name must be a simple filename using letters, digits, dots, underscores, or hyphens.'
+    }
+    $path = Join-Path $mobileEntriesPath $MobileName
+    $file = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Mobile definition '$path' must be a regular file, not a directory or link."
+    }
+    if ($PSCmdlet.ShouldProcess($file.FullName, 'Remove mobile definition')) {
+        Remove-Item -LiteralPath $file.FullName -ErrorAction Stop
+        Write-Host "[+] Removed mobile definition: $($file.FullName)"
+    }
+}
+
 function New-MobileDeployment {
 <#
 .SYNOPSIS

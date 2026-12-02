@@ -11,7 +11,7 @@ $issues = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $root 'MobileManager.psm1'), [ref]$tokens, [ref]$issues)
 if ($issues.Count) { throw ($issues.Message -join "`n") }
-$names = @('Get-LinuxDeploymentUsers', 'Get-LinuxResultHeader', 'Get-LinuxResultFooter', 'ConvertFrom-WindowsDeploymentResult', 'ConvertFrom-LinuxDeploymentResult', 'Test-DeploymentTaskPlan', 'Get-DeploymentTaskSelection', 'Set-MobileConfig', 'Write-MobileFile', 'Get-MobileData', 'Set-Groups',
+$names = @('Get-LinuxDeploymentUsers', 'Get-LinuxResultHeader', 'Get-LinuxResultFooter', 'ConvertFrom-WindowsDeploymentResult', 'ConvertFrom-LinuxDeploymentResult', 'Test-DeploymentTaskPlan', 'Get-DeploymentTaskSelection', 'Set-MobileConfig', 'Remove-MobileDeployment', 'Write-MobileFile', 'Get-MobileData', 'Set-Groups',
     'Resolve-GroupType', 'Get-LinuxDeployScript', 'New-LinuxTask-LeaveDomain', 'ConvertTo-BashArgument')
 $parts = @($ast.FindAll({ param($node)
     ($node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $names) -or
@@ -86,6 +86,32 @@ legacy,,Legacy User
 '@ | Set-Content (Join-Path $entries 'legacy')
         $legacy = Get-MobileData 'legacy' -mobileEntriesPath $entries -defaultUserpath $defaults -fallbackPass 'fixture'
         Assert ($legacy.AllUsers[0].FullName -eq 'Legacy User') 'Legacy name column lost compatibility'
+
+        # Finalization deletes only the selected definition, with native preview support.
+        Set-Content (Join-Path $entries 'finished') 'fixture definition'
+        Set-Content (Join-Path $entries 'finished-other') 'other mobile'
+        Set-Content (Join-Path $fixture 'finished.smb.cms') 'retained credential'
+        Set-Content (Join-Path $fixture 'finished.log') 'retained audit'
+        Remove-MobileDeployment finished -mobileEntriesPath $entries -WhatIf
+        Assert (Test-Path (Join-Path $entries 'finished')) 'WhatIf removed the definition'
+        Remove-MobileDeployment finished -mobileEntriesPath $entries -Confirm:$false
+        Assert (-not (Test-Path (Join-Path $entries 'finished'))) 'Selected definition was not removed'
+        Assert ((Get-Content (Join-Path $entries 'finished-other')) -eq 'other mobile') 'Removal affected a different mobile'
+        Assert ((Get-Content (Join-Path $fixture 'finished.smb.cms')) -eq 'retained credential' -and (Test-Path (Join-Path $fixture 'finished.log'))) 'Removal deleted retained deployment data'
+        New-Item -ItemType Directory (Join-Path $entries 'directory') | Out-Null
+        foreach ($name in @('../finished.smb.cms','..','finished*','directory','missing')) {
+            $rejected=$false
+            try { Remove-MobileDeployment $name -mobileEntriesPath $entries -Confirm:$false } catch { $rejected=$true }
+            Assert $rejected "Unsafe/missing/non-file definition was accepted: $name"
+        }
+        # Linux fixtures can create a symlink without Windows developer-mode privileges.
+        if ([IO.Path]::DirectorySeparatorChar -eq '/') {
+            $link=Join-Path $entries 'linked'
+            New-Item -ItemType SymbolicLink -Path $link -Target (Join-Path $entries 'finished-other') | Out-Null
+            $rejected=$false
+            try { Remove-MobileDeployment linked -mobileEntriesPath $entries -Confirm:$false } catch { $rejected=$true }
+            Assert ($rejected -and (Test-Path $link)) 'Definition link was not rejected'
+        }
 
         function Get-LocalUser { [CmdletBinding()] param($Name)
             if ($script:mode -eq 'missing') { if ($ErrorActionPreference -eq 'Stop') { throw 'Missing' }; return }
