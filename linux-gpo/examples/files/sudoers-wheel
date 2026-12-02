@@ -1,0 +1,4 @@
+# Managed by linux-gpo (base)
+Defaults use_pty
+Defaults logfile="/var/log/sudo.log"
+%wheel ALL=(ALL) ALL

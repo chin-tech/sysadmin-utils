@@ -1,0 +1,3 @@
+# Name           State    Custom(1/0)  Source (under services/)
+# Custom .service-only unit (no .timer): enables and starts node-exporter.service directly
+node-exporter    present  1            node-exporter

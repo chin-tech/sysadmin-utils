@@ -1,0 +1,3 @@
+# type  path                                state    source (under files/)  perm  owner
+dir     /etc/nginx/conf.d                   present  755                    root:root
+file    /etc/nginx/conf.d/90-hardening.conf present  nginx-hardening.conf   644   root:root

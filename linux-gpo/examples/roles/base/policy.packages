@@ -1,0 +1,7 @@
+# Name          State (yes/no)
+vim             yes
+curl            yes
+aide            yes
+chrony          yes
+fapolicyd       no
+telnet          no

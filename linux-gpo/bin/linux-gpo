@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# linux-gpo: Minimal, pure-Bash 4.2+ role-based GPO agent for RHEL 7.9 and RHEL 8.10.
+set -euo pipefail
+
+_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -n "${GPO_LIB_DIR:-}" && -d "$GPO_LIB_DIR" ]]; then
+    _LIB_DIR="$GPO_LIB_DIR"
+elif [[ -d "$_SCRIPT_DIR/../lib" ]]; then
+    _LIB_DIR="$(cd "$_SCRIPT_DIR/../lib" && pwd)"
+elif [[ -d "/usr/local/lib/linux-gpo" ]]; then
+    _LIB_DIR="/usr/local/lib/linux-gpo"
+else
+    printf 'ERROR: Cannot locate linux-gpo lib directory.\n' >&2
+    exit 1
+fi
+
+# shellcheck source=../lib/core.sh
+source "$_LIB_DIR/core.sh"
+# shellcheck source=../lib/apply.sh
+source "$_LIB_DIR/apply.sh"
+
+usage() {
+    cat <<'EOF'
+Usage: linux-gpo [OPTIONS] <COMMAND>
+
+Commands:
+  apply       Pull, verify manifest/signature, and apply configured ROLES
+  check       Dry-run drift check without changing the system (exit 2 on drift)
+  sync        Pull and verify repository into local cache without applying
+  verify      Verify OpenSSL signature and SHA256 manifest of cached repo
+  status      Show last run compliance summary
+  version     Show version and detected RHEL package backend
+
+Options:
+  -c, --config <path>   Path to agent.conf (default: /etc/linux-gpo/agent.conf)
+  --no-fetch            Use verified local cache without pulling upstream
+  --root <dir>          Operate relative to alternate root directory
+  --jitter <seconds>    Sleep random 0..N seconds before syncing
+  -v, --verbose         Enable debug output
+  -q, --quiet           Only show warnings and errors
+  -h, --help            Show help
+EOF
+}
+
+cmd_run() {
+    local mode="$1" # apply | check
+    [[ "$mode" == "check" ]] && GPO_DRY_RUN=1 || GPO_DRY_RUN=0
+
+    GPO_RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    gpo_load_config "$GPO_CONFIG_FILE" || return "$GPO_EXIT_ERR"
+    gpo_apply_jitter
+    gpo_acquire_lock || return "$GPO_EXIT_LOCKED"
+    trap 'gpo_release_lock' EXIT
+
+    local sync_rc=0
+    gpo_sync_repo || sync_rc=$?
+    if [[ "$sync_rc" -ne 0 ]]; then
+        gpo_write_state "FAILED" "$sync_rc" ""
+        return "$sync_rc"
+    fi
+
+    GPO_COUNT_OK=0
+    GPO_COUNT_CHANGED=0
+    GPO_COUNT_FAILED=0
+
+    apply_roles ${ROLES[@]+"${ROLES[@]}"}
+
+    local roles_csv=""
+    if [[ "${#ROLES[@]}" -gt 0 ]]; then
+        local IFS=','
+        roles_csv="${ROLES[*]}"
+    fi
+
+    local status="COMPLIANT" final_rc="$GPO_EXIT_OK"
+    if [[ "$GPO_COUNT_FAILED" -gt 0 ]]; then
+        status="FAILED"
+        final_rc="$GPO_EXIT_ERR"
+    elif [[ "$GPO_COUNT_CHANGED" -gt 0 ]]; then
+        if [[ "$GPO_DRY_RUN" -eq 1 ]]; then
+            status="DRIFT_DETECTED"
+            final_rc="$GPO_EXIT_DRIFT"
+        else
+            status="CHANGED"
+            final_rc="$GPO_EXIT_OK"
+        fi
+    fi
+
+    gpo_write_state "$status" "$final_rc" "$roles_csv"
+    gpo_log "INFO" "Done: status=$status ok=$GPO_COUNT_OK changed=$GPO_COUNT_CHANGED failed=$GPO_COUNT_FAILED"
+    return "$final_rc"
+}
+
+cmd_sync() {
+    GPO_RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    gpo_load_config "$GPO_CONFIG_FILE" || return "$GPO_EXIT_ERR"
+    gpo_apply_jitter
+    gpo_acquire_lock || return "$GPO_EXIT_LOCKED"
+    trap 'gpo_release_lock' EXIT
+    gpo_sync_repo
+}
+
+cmd_verify() {
+    gpo_load_config "$GPO_CONFIG_FILE" || return "$GPO_EXIT_ERR"
+    local current="$GPO_STATE_DIR/cache/current"
+    if [[ ! -d "$current" ]]; then
+        gpo_log "ERROR" "No cached policy repo at $current"
+        return "$GPO_EXIT_ERR"
+    fi
+    gpo_verify_repo "$current"
+}
+
+cmd_status() {
+    gpo_load_config "$GPO_CONFIG_FILE" || return "$GPO_EXIT_ERR"
+    local sf="$GPO_STATE_DIR/last_run.state"
+    if [[ ! -f "$sf" ]]; then
+        printf 'No runs recorded yet (%s not found).\n' "$sf"
+        return 0
+    fi
+    cat "$sf"
+}
+
+cmd_version() {
+    printf 'linux-gpo %s\n' "$GPO_VERSION"
+    printf 'bash:     %s\n' "$BASH_VERSION"
+    printf 'packages: %s\n' "$(_gpo_detect_pkg_mgr)"
+}
+
+main() {
+    local command=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -c|--config) GPO_CONFIG_FILE="$2"; shift 2 ;;
+            --no-fetch)  GPO_NO_FETCH=1; shift ;;
+            --root)      GPO_TARGET_ROOT="$2"; shift 2 ;;
+            --jitter)    GPO_JITTER_MAX="$2"; shift 2 ;;
+            -v|--verbose) GPO_VERBOSE=1; shift ;;
+            -q|--quiet)  GPO_QUIET=1; shift ;;
+            -h|--help)   usage; exit 0 ;;
+            -*)          printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit "$GPO_EXIT_ERR" ;;
+            *)
+                if [[ -z "$command" ]]; then
+                    command="$1"
+                else
+                    printf 'Unexpected argument: %s\n' "$1" >&2; usage >&2; exit "$GPO_EXIT_ERR"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    [[ -n "$command" ]] || { usage >&2; exit "$GPO_EXIT_ERR"; }
+
+    case "$command" in
+        apply)   cmd_run apply ;;
+        check)   cmd_run check ;;
+        sync)    cmd_sync ;;
+        verify)  cmd_verify ;;
+        status)  cmd_status ;;
+        version) cmd_version ;;
+        *)       printf 'Unknown command: %s\n' "$command" >&2; usage >&2; exit "$GPO_EXIT_ERR" ;;
+    esac
+}
+
+main "$@"

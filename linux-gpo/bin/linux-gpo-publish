@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# linux-gpo-publish: Generate ECDSA keys, build MANIFEST.sha256, and sign/verify via OpenSSL.
+# Compatible with RHEL 7.9 (OpenSSL 1.0.2k, Bash 4.2) and RHEL 8.10 (OpenSSL 1.1.1k, Bash 4.4).
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage:
+  linux-gpo-publish init-keys <out-dir>
+  linux-gpo-publish sign      <repo-dir> <private-key>
+  linux-gpo-publish verify    <repo-dir> <public-key>
+EOF
+}
+
+cmd_init_keys() {
+    local out_dir="$1"
+    mkdir -p "$out_dir"
+    local priv="$out_dir/repo-signing.key"
+    local pub="$out_dir/repo-signing.pub"
+
+    if [[ -e "$priv" || -e "$pub" ]]; then
+        printf 'ERROR: Key files already exist in %s\n' "$out_dir" >&2
+        exit 1
+    fi
+
+    umask 077
+    openssl ecparam -name prime256v1 -genkey -noout -out "$priv"
+    chmod 0600 "$priv"
+    openssl pkey -in "$priv" -pubout -out "$pub"
+    chmod 0644 "$pub"
+    printf 'Created keypair:\n  private: %s\n  public:  %s\n' "$priv" "$pub"
+}
+
+cmd_sign() {
+    local repo="$1" key="$2"
+    [[ -d "$repo" ]] || { printf 'ERROR: Repo directory not found: %s\n' "$repo" >&2; exit 1; }
+    [[ -r "$key" ]]  || { printf 'ERROR: Private key not readable: %s\n' "$key" >&2; exit 1; }
+
+    local manifest="$repo/MANIFEST.sha256"
+    local tmp="$repo/.MANIFEST.sha256.tmp.$$"
+
+    (
+        cd "$repo"
+        find . -type f \
+            ! -path './.git/*' \
+            ! -name 'MANIFEST.sha256' \
+            ! -name 'MANIFEST.sha256.sig' \
+            ! -name '.MANIFEST.sha256.tmp.*' \
+            | sed 's|^\./||' \
+            | LC_ALL=C sort \
+            | while IFS= read -r rel; do
+                sha256sum "$rel"
+            done
+    ) > "$tmp"
+
+    mv -f "$tmp" "$manifest"
+    openssl dgst -sha256 -sign "$key" -out "$repo/MANIFEST.sha256.sig" "$manifest"
+    printf 'Signed %s (%s files)\n' "$manifest" "$(wc -l < "$manifest" | tr -d '[:space:]')"
+}
+
+cmd_verify() {
+    local repo="$1" pub="$2"
+    local script_dir lib_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    lib_dir="$([[ -d "$script_dir/../lib" ]] && (cd "$script_dir/../lib" && pwd) || printf '/usr/local/lib/linux-gpo')"
+
+    GPO_LOG_FILE=""
+    # shellcheck source=../lib/core.sh
+    source "$lib_dir/core.sh"
+    PUBLIC_KEY="$pub"
+    gpo_verify_repo "$repo"
+}
+
+main() {
+    local cmd="${1:-}"
+    case "$cmd" in
+        init-keys) [[ $# -eq 2 ]] || { usage >&2; exit 1; }; cmd_init_keys "$2" ;;
+        sign)      [[ $# -eq 3 ]] || { usage >&2; exit 1; }; cmd_sign "$2" "$3" ;;
+        verify)    [[ $# -eq 3 ]] || { usage >&2; exit 1; }; cmd_verify "$2" "$3" ;;
+        -h|--help) usage ;;
+        *)         usage >&2; exit 1 ;;
+    esac
+}
+
+main "$@"

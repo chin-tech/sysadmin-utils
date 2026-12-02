@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# One-shot initialization for the local LAPS password rotation service.
+set -euo pipefail
+
+ROOT="${GPO_TARGET_ROOT:-/}"
+[[ "$ROOT" == "/" ]] && ROOT=""
+
+install -d -m 0700 "${ROOT}/etc/laps"
+cat > "${ROOT}/etc/laps/laps.conf" <<'EOF'
+# Initialized by setup-laps
+ROTATE_USER=localadmin
+PASSWORD_LENGTH=24
+ROTATION_DAYS=30
+EOF
+chmod 0600 "${ROOT}/etc/laps/laps.conf"
+
+if [[ -n "${GPO_STATE_DIR:-}" ]]; then
+    printf 'setup-laps-ok\n' >> "${GPO_STATE_DIR}/setup-laps.runs"
+fi

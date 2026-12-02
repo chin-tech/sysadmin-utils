@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# One-shot web root initialization for the web role.
+set -euo pipefail
+
+ROOT="${GPO_TARGET_ROOT:-/}"
+[[ "$ROOT" == "/" ]] && ROOT=""
+
+install -d -m 0755 "${ROOT}/var/www/html"
+if [[ ! -f "${ROOT}/var/www/html/index.html" ]]; then
+    cat > "${ROOT}/var/www/html/index.html" <<'EOF'
+<!doctype html>
+<html><head><title>Managed RHEL Web Host</title></head>
+<body><h1>Managed by linux-gpo</h1></body></html>
+EOF
+    chmod 0644 "${ROOT}/var/www/html/index.html"
+fi

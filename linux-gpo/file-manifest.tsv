@@ -1,0 +1,3 @@
+# ROLE | SRC | DST | MODE | OWNER | VALIDATION | RELOAD-UNIT | HASH
+
+base | 99-ssh.conf | /etc/ssh/sshd_config.d/99-linux-gpo.conf | 0644 | root:root | sshd -t | sshd.service | <SHA>

@@ -1,0 +1,13 @@
+[Unit]
+Description=Periodic linux-gpo Policy Pull and Enforcement Timer
+
+[Timer]
+# Compatible with RHEL 7.9 (systemd 219) and RHEL 8.10 (systemd 239).
+# Startup jitter is handled by 'linux-gpo --jitter 300' in linux-gpo.service.
+OnBootSec=2min
+OnUnitActiveSec=30min
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

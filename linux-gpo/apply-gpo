@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+
+SRC='/apps/linux-gpo/'
+STG='/tmp/linux-gpo-stg/'
+POL='/var/lib/linux-gpo/current'
+KEY='/apps/linux-gpo/verify.pem'
+TAG='linux-gpo'
+
+log() {
+   logger -t "$TAG" "$1"
+}
+
+if [[ -d $SRC ]]; then
+   rsync -aq --delete "$SRC/" "$STG"
+fi
+
+
+if ! openssl dgst -sha256 -verify "$KEY" -signature "$STG/manifest.sig" "$STG/manifest.json" >/dev/null 2>&1; then
+   log "CRITICAL: Policy signature verifcation failed. Aborting enforcement"
+   exit 1
+fi
+
+ROLE='base'
+
+
+for module in /opt/linux-gpo/modules/; do
+   [[ -x $module ]] || continue
+   log "Applying module [ $(basename $module) ] -- [ Role = $ROLE ]"
+   $module $POL $ROLE
+done
+
+log "Policy enforcement complete"

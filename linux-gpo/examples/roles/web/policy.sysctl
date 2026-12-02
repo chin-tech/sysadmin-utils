@@ -1,0 +1,3 @@
+# Web server kernel tuning (also overrides base kernel.kptr_restrict to demonstrate role precedence)
+net.core.somaxconn = 4096
+kernel.kptr_restrict = 2

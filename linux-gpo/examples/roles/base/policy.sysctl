@@ -1,0 +1,39 @@
+# /etc/sysctl.d/99-stig.conf - RHEL 8 STIG (V2R9)
+# Parser can handle the = sign since it willl grab first and last fields
+
+# Kernel hardening
+kernel.kexec_load_disabled = 1
+kernel.dmesg_restrict = 1
+kernel.perf_event_paranoid = 2
+kernel.randomize_va_space = 2
+kernel.core_pattern = |/bin/false
+kernel.unprivileged_bpf_disabled = 1
+kernel.yama.ptrace_scope = 1
+kernel.kptr_restrict = 1
+user.max_user_namespaces = 0
+net.core.bpf_jit_harden = 2
+fs.protected_symlinks = 1
+fs.protected_hardlinks = 1
+
+# IPv4
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.log_martians = 1
+net.ipv4.conf.default.log_martians = 1
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.conf.all.forwarding = 0
+
+# IPv6
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv6.conf.default.accept_source_route = 0
+net.ipv6.conf.all.accept_ra = 0
+net.ipv6.conf.default.accept_ra = 0
+net.ipv6.conf.all.forwarding = 0

@@ -1,0 +1,7 @@
+# Name        State     Custom(1/0)  Source (under services/)
+# If custom is 1, all files in services/<Source>/ are placed in /etc/systemd/system/
+auditd        present
+chronyd       present
+bluetooth     masked
+kdump         absent
+laps          present   1            laps

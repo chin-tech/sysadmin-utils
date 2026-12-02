@@ -1,0 +1,20 @@
+# /etc/linux-gpo/agent.conf
+
+# Pull source: "local" (e.g. NFS mount) or "git"
+SOURCE_TYPE="local"
+SOURCE_URL="/mnt/nfs/linux-gpo"
+SOURCE_REF="main"
+
+# Mandatory OpenSSL public key used to verify MANIFEST.sha256.sig
+PUBLIC_KEY="/etc/linux-gpo/repo-signing.pub"
+
+# Ordered list of roles to apply (each lives under <repo>/roles/<role>/)
+ROLES=(base)
+
+# Re-enforce the re-verified local cache if the NFS/git source is unreachable
+ALLOW_CACHED_ON_FETCH_FAILURE="true"
+
+# Local state & logging
+STATE_DIR="/var/lib/linux-gpo"
+LOG_FILE="/var/log/linux-gpo/agent.log"
+USE_SYSLOG="true"

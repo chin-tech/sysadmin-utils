@@ -1,0 +1,22 @@
+[Unit]
+Description=linux-gpo Autonomous Policy Enforcement Agent (RHEL 7.9 / 8.10)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Built-in --jitter handles random delay cleanly on RHEL 7.9 (systemd 219) and RHEL 8.10 (systemd 239)
+ExecStart=/usr/local/sbin/linux-gpo --jitter 300 apply
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=linux-gpo
+
+NoNewPrivileges=no
+PrivateTmp=yes
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+TimeoutStartSec=600

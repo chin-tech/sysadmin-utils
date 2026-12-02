@@ -1,0 +1,7 @@
+# type  path                        state    source (under files/)  perm  owner
+dir     /etc/sshd_config.d          present  755                    root:root
+file    /etc/sshd_config.d/base     present  sshd-base              644   root:root
+file    /etc/issue.net              present  issue.net              644   root:root
+file    /etc/sudoers.d/90-wheel     present  sudoers-wheel          440   root:root
+file    /etc/chrony.d/corp.conf     present  chrony-corp            644   root:root
+file    /etc/hosts.equiv            absent

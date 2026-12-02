@@ -1,0 +1,5 @@
+# Managed by linux-gpo (base)
+server ntp1.corp.internal iburst maxpoll 10
+server ntp2.corp.internal iburst maxpoll 10
+makestep 1.0 3
+rtcsync

@@ -1,0 +1,2 @@
+# type  path            state    perm  owner
+dir     /var/log/ops    present  750   root:root

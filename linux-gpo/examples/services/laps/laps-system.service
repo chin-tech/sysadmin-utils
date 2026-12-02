@@ -1,0 +1,11 @@
+[Unit]
+Description=Local Administrator Password Rotation (LAPS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/laps/laps.conf
+ExecStart=/usr/local/sbin/laps-rotate
+Nice=10
+PrivateTmp=yes
