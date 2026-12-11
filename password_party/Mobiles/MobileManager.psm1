@@ -3309,66 +3309,6 @@ function Get-WindowsCollector-Symantec {
         }).ToString()
 }
 
-function Get-WindowsCollector-Ivanti {
-    return ({
-            function Get-IvantiInformation {
-                $paths = @(
-                    'HKLM:\SOFTWARE\LANDesk\ManagementSuite\WinClient'
-                    'HKLM:\SOFTWARE\WOW6432Node\LANDesk\ManagementSuite\WinClient'
-                    'HKLM:\SOFTWARE\WOW6432Node\LANDesk\Inventory'
-                    'HKLM:\SOFTWARE\Ivanti\Endpoint Manager'
-                )
-                $registrations = @(foreach ($path in $paths) { Read-MobileRegistryKey -Path $path })
-                # Ivanti Endpoint Manager: Client connectivity / Core information.
-                $coreRegistrations = @(foreach ($path in @(
-                            'HKLM:\SOFTWARE\WOW6432Node\Intel\LANDesk\LDWM'
-                            'HKLM:\SOFTWARE\Intel\LANDesk\LDWM'
-                        )) { Read-MobileRegistryKey -Path $path })
-                $core = $coreRegistrations | Where-Object {
-                    $_.Status -eq 'Found' -and -not [string]::IsNullOrWhiteSpace([string]$_.Values.CoreServer)
-                } | Select-Object -First 1
-
-                $failures = [System.Collections.Generic.List[string]]::new()
-                foreach ($registration in (@($registrations) + @($coreRegistrations))) {
-                    if ($registration.Status -eq 'Error') { $failures.Add("$($registration.Path): $($registration.Error)") }
-                }
-                $services = @()
-                $servicesCollected = $false
-                try {
-                    $services = @(Get-CimInstance Win32_Service -ErrorAction Stop | Where-Object {
-                            $_.Name -match '^(?:LANDesk|Ivanti)' -or $_.DisplayName -match 'Ivanti|LANDesk'
-                        } | Select-Object Name, DisplayName, State, StartMode)
-                    $servicesCollected = $true
-                } catch { $failures.Add("Services: $($_.Exception.Message)") }
-
-                $version = $registrations | Where-Object { $_.Status -eq 'Found' -and $_.Values.Version } |
-                    Select-Object -First 1
-                $automatic = @($services | Where-Object StartMode -eq 'Auto')
-                $stopped = @($automatic | Where-Object State -ne 'Running')
-                $detected = (@($registrations + $coreRegistrations | Where-Object Status -eq 'Found').Count -gt 0 -or $services.Count -gt 0)
-
-                [PSCustomObject]@{
-                    Status                 = if ($failures.Count) { 'Partial' } elseif ($detected) { 'Collected' } else { 'NotDetected' }
-                    Installed              = if ($detected) { $true } elseif ($failures.Count) { $null } else { $false }
-                    Version                = if ($version) { $version.Values.Version } else { $null }
-                    ConfiguredCoreServer   = if ($core) { $core.Values.CoreServer } else { $null }
-                    CoreServerSourcePath   = if ($core) { $core.Path } else { $null }
-                    CoreServerStatus       = if ($core) { 'Collected' }
-                    elseif (@($coreRegistrations | Where-Object Status -eq 'Error').Count) { 'CollectionFailed' }
-                    else { 'Unavailable' }
-                    Services               = $services
-                    AutomaticServicesReady = if (-not $servicesCollected -or -not $automatic.Count) { $null } else { $stopped.Count -eq 0 }
-                    PolicyStatus           = $null
-                    LastPolicySync         = $null
-                    LastSecurityScan       = $null
-                    Registrations          = $registrations
-                    CoreRegistrations      = $coreRegistrations
-                    Failures               = $failures.ToArray()
-                }
-            }
-        }).ToString()
-}
-
 function Get-WindowsInformationBlock {
     $parts = [System.Collections.Generic.List[string]]::new()
 
@@ -3376,7 +3316,6 @@ function Get-WindowsInformationBlock {
     $parts.Add((Get-WindowsCollector-Registry))
     $parts.Add((Get-WindowsCollector-Symantec))
     $parts.Add((Get-WindowsCollector-DiskSpace))
-    $parts.Add((Get-WindowsCollector-Ivanti))
 
     # 2. Add System Baseline & Aggregator Script
     $parts.Add(({
@@ -3415,7 +3354,6 @@ function Get-WindowsInformationBlock {
                 # Execute Modular Collectors
                 $symantecInfo = Get-SymantecInformation
                 $diskInfo    = Get-DiskSpace
-                $ivantiInfo  = Get-IvantiInformation
 
                 $systemDrive = if ($env:SystemDrive) { $env:SystemDrive } else { 'C:' }
                 $systemDisk  = $diskInfo.Volumes | Where-Object Drive -eq $systemDrive | Select-Object -First 1
@@ -3430,9 +3368,6 @@ function Get-WindowsInformationBlock {
                         AVDefs              = $symantecInfo.DefinitionDate
                         AVDefsRevision      = $symantecInfo.DefinitionRevision
                         AVDefsStatus        = $symantecInfo.Status
-                        IvantiVersion       = $ivantiInfo.Version
-                        IvantiCoreServer    = $ivantiInfo.ConfiguredCoreServer
-                        IvantiServicesReady = $ivantiInfo.AutomaticServicesReady
                         License             = $activationStatus
                         DiskFreeGB          = $systemDisk.FreeGB
                         DiskLow             = $diskInfo.LowSpace
@@ -3440,7 +3375,6 @@ function Get-WindowsInformationBlock {
 
                     Details = [PSCustomObject]@{
                         Disks    = $diskInfo.Volumes
-                        Ivanti   = $ivantiInfo
                         Symantec = $symantecInfo
                     }
                 }
@@ -3482,11 +3416,8 @@ csv_value Platform string "$(. /etc/os-release && echo "${ID^^}-${VERSION_ID}")"
 csv_value Summary.Kernel string "$(uname -r)"
 csv_value Summary.Cores number "$(nproc)"
 csv_value Summary.AVDefs string "$(clamscan -V 2>/dev/null | awk -F'/' '{print $NF}' | xargs -I{} date -d "{}" +'%Y/%m/%d' 2>/dev/null)"
-csv_value Summary.IvantiVersion null ''
-csv_value Summary.IvantiServicesReady null ''
 csv_value Summary.License null ''
 csv_value Summary.DiskLow bool false
-csv_value Details.Ivanti null ''
 '@
 }
 
@@ -4257,8 +4188,6 @@ function Format-HostCollector {
             @{ Header = 'FREE GB'; Property = 'DiskFreeGB' }
         )
         $windowsColumns = @(
-            @{ Header = 'IVANTI'; Property = 'IvantiVersion' }
-            @{ Header = 'IVANTI CORE'; Property = 'IvantiCoreServer' }
             @{ Header = 'LICENSE'; Property = 'License' }
         )
         # PlatformFamily is collector provenance; fall back to the OS label for older results.
