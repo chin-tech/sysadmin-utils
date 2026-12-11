@@ -40,7 +40,7 @@ The console report lists each target, platform, definition status, current scan 
 
 Definition status is `Current`, `Stale`, `FutureDate`, or `Unknown`. Recognized unambiguous dates are compared by UTC calendar date. Unknown/unsupported date formats are not guessed; the vendor value remains in the inventory details. The scan command does not download or install signatures.
 
-Linux dispatches a root-owned transient systemd service through `dzdo`. Its worker runs `clamscan` with a timeout, configured paths, and an explicit per-scan `--log` file. `clamscan` has no universal results directory; this program creates durable managed history under `/var/log/mobiles/preflight` by default (`Preflight.LinuxScanStateDirectory`). It uses `bash`, `systemd-run`/`systemctl`, `flock`, `jq`, GNU `date`/coreutils, and procps. A dispatch lock, service state, and native `clamscan` process detection prevent duplicate scans. Services survive SSH disconnects. Abandoned/inactive workers are reported as `Interrupted` rather than being mistaken for successful completion.
+Linux dispatches a root-owned transient systemd service through `dzdo`. Its worker runs `clamscan` with a timeout, configured paths, and an explicit per-scan `--log` file. `clamscan` has no universal results directory; this program creates durable managed history under `/var/log/mobiles/preflight` by default (`Preflight.LinuxScanStateDirectory`). It uses `bash`, `systemd-run`/`systemctl`, `flock`, GNU `date`/coreutils, and procps. A dispatch lock, service state, and native `clamscan` process detection prevent duplicate scans. Services survive SSH disconnects. Abandoned/inactive workers are reported as `Interrupted` rather than being mistaken for successful completion.
 
 Both the elevated dispatcher and detached worker use `Preflight.LinuxToolDirectories` as their explicit PATH. Defaults include `/usr/local/bin`, `/usr/local/sbin`, and the standard system directories; add your site's custom tool directories there if needed. Use only administrator-controlled directories, since these commands run as root. This avoids dependencies disappearing when dzdo or systemd supplies a different PATH from the SSH login. Missing dependency errors include the searched PATH.
 
@@ -57,3 +57,13 @@ A host is marked successful only with current definitions, a managed clean resul
 ## Scope
 
 The scan command evaluates AV definitions and scan history only. It does not change networking, boot options, crypto policy, credential files, or `fstab`.
+
+## Linux result transport
+
+Linux scripts now emit quoted CSV with `Path,Type,Value` columns. A shared Bash `csv_value` helper escapes double quotes and preserves embedded commas/newlines. Paths such as `Scan.Current.ExitCode` or `Actions.0.Name` identify fields; the PowerShell controller rebuilds nested objects and arrays with `ConvertFrom-Csv`. Quoting, numeric culture and empty arrays are handled centrally rather than repeated in every collector. Linux no longer requires `jq` or Python for reporting. Scan workers continue to use the same plain-text state files and native ClamAV logs. Existing JSON result files are passed through as quoted fields and decoded on the controller; historical JSON index files may require one additional SSH query.
+
+The terminal display and controller `.log`/`.jsonl` audit formats remain unchanged. The CSV is endpoint transport, not a new audit format.
+
+## Additional Symantec log locations
+
+Native log evidence now searches `%ProgramData%\Symantec\Symantec Endpoint Protection\Logs` and its `AV` subfolder, alongside the existing versioned/`CurrentVersion` `Data\Logs\AV` locations. The site-reported `Syamentec Endpoint Protection` spelling is also accepted as a fallback. Returned evidence includes the three newest distinct files, modification timestamps and bounded excerpts; it remains evidence for operator review, not a parsed clean-scan verdict. Broadcom documents the [versioned AV log location](https://knowledge.broadcom.com/external/article/151455/scan-endpoint-protection-clients-from-a.html).

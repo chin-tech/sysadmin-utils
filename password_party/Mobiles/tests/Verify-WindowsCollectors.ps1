@@ -6,7 +6,7 @@ $issues = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path $PSScriptRoot -Parent) 'MobileManager.psm1'), [ref]$tokens, [ref]$issues)
 if ($issues.Count) { throw ($issues.Message -join "`n") }
-$names = @('Test-DeploymentTaskPlan', 'Get-DeploymentTaskSelection', 'Get-WindowsCollector-Registry', 'Get-WindowsCollector-Symantec', 'Get-WindowsCollector-Ivanti',
+$names = @('Get-LinuxCsvWriter', 'ConvertFrom-LinuxCsv', 'ConvertFrom-LinuxCsvTree', 'Test-DeploymentTaskPlan', 'Get-DeploymentTaskSelection', 'Get-WindowsCollector-Registry', 'Get-WindowsCollector-Symantec', 'Get-WindowsCollector-Ivanti',
     'Get-WindowsInformationBlock', 'Get-WindowsCollector-DiskSpace', 'Get-LinuxInformationScript', 'Get-LinuxCollector-DiskSpace',
     'Edit-UserRight', 'Get-TaskData', 'New-WindowsPostTask-UserRights', 'Get-PostDeployScript')
 $definitions = $ast.FindAll({ param($node)

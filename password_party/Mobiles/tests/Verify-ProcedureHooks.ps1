@@ -7,7 +7,7 @@ $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'MobileManager.psm1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join '; ') }
 $statements = @($ast.EndBlock.Statements)
-$names = @('Get-LinuxDeploymentUsers', 'Get-LinuxResultHeader', 'Get-LinuxResultFooter', 'ConvertFrom-WindowsDeploymentResult', 'ConvertFrom-LinuxDeploymentResult', 'ConvertTo-MobileLogLines', 'Format-MobileRunEvent', 'Show-MobileRunLog', 'Get-MobileProcedureHooks', 'Write-MobileRunEvent', 'New-MobileRunLog', 'Get-WindowsProcedureHookRunner',
+$names = @('Get-LinuxCsvWriter', 'ConvertFrom-LinuxCsv', 'ConvertFrom-LinuxCsvTree', 'Get-LinuxDeploymentUsers', 'Get-LinuxResultHeader', 'Get-LinuxResultFooter', 'ConvertFrom-WindowsDeploymentResult', 'ConvertFrom-LinuxDeploymentResult', 'ConvertTo-MobileLogLines', 'Format-MobileRunEvent', 'Show-MobileRunLog', 'Get-MobileProcedureHooks', 'Write-MobileRunEvent', 'New-MobileRunLog', 'Get-WindowsProcedureHookRunner',
     'New-LinuxTask-RestoreSmbBoot', 'Get-LinuxProcedureHookScript', 'ConvertTo-BashArgument', 'Get-LinuxDeployScript', 'Get-LinuxUnregisterScript',
     'New-LinuxTask-LeaveDomain', 'Get-DeploymentTaskSelection', 'Test-DeploymentTaskPlan',
     'Register-MobileDeployment', 'Unregister-Deployment')
@@ -38,7 +38,7 @@ try {
             [pscustomobject]@{ Target='empty'; ExitCode=255; StdOut=''; StdErr='' }
         ))
         Assert ($linuxResults.Count -eq 4 -and $linuxResults[0].Success) 'Linux replies were lost'
-        Assert ($linuxResults[1].Failures[0] -like 'Invalid JSON*' -and $linuxResults[2].Failures[0] -eq 'permission denied' -and $linuxResults[3].Failures[0] -like '*255*') 'Linux failures lost their diagnostics'
+        Assert ($linuxResults[1].Failures[0] -like 'Invalid Linux*' -and $linuxResults[2].Failures[0] -eq 'permission denied' -and $linuxResults[3].Failures[0] -like '*255*') 'Linux failures lost their diagnostics'
         $scripts = Join-Path $fixture 'Scripts'
         New-Item -ItemType Directory -Path "$scripts/Check-in", "$scripts/Check-out" | Out-Null
         Set-Content -LiteralPath "$scripts/Check-out/10-first.ps1" -Value 'Write-Output "first:$env:MOBILE_NAME"'
@@ -102,7 +102,7 @@ try {
 
         $plan = (Import-PowerShellDataFile (Join-Path $root 'MobileManager.psd1')).PrivateData.PSData.DefaultConfig.DeploymentTasks
         $script:Config = [pscustomobject]@{ DeploymentTasks = $plan; MobileDeployments = "$fixture/logs" }
-        if ((Get-Command bash -ErrorAction SilentlyContinue) -and (Get-Command jq -ErrorAction SilentlyContinue)) {
+        if (Get-Command bash -ErrorAction SilentlyContinue) {
             $tools = Join-Path $fixture 'tools'
             New-Item -ItemType Directory -Path $tools | Out-Null
             [IO.File]::WriteAllText("$tools/dzdo", "#!/usr/bin/env bash`nexec `"`$@`"`n")
@@ -119,7 +119,7 @@ record_action Fixture 'no detail' Success
 record_failure 'fixture failure'
 '@ + "`n" + (Get-LinuxResultFooter)
                     [IO.File]::WriteAllText($envelopePath, $envelope)
-                    $envelopeResult = ((& bash $envelopePath) -join "`n") | ConvertFrom-Json
+                    $envelopeResult = ConvertFrom-LinuxCsv ((& bash $envelopePath) -join "`n")
                     Assert (-not $envelopeResult.Success -and $envelopeResult.Failures[0] -eq 'fixture failure' -and $null -eq $envelopeResult.Actions[1].Details) 'Shared Linux logger lost failures or null details'
                     if ($textDetails) { Assert ($envelopeResult.Actions[0].Details -is [string]) 'Check-in text details changed type' }
                     else { Assert ($envelopeResult.Actions[0].Details.Value -eq 'quoted detail') 'Check-out JSON details changed type' }
@@ -135,7 +135,7 @@ record_failure 'fixture failure'
                 $path = Join-Path $fixture 'checkout.sh'
                 [IO.File]::WriteAllText($path, $text)
                 $json = & bash $path
-                $linux = ($json -join "`n") | ConvertFrom-Json
+                $linux = ConvertFrom-LinuxCsv ($json -join "`n")
                 Assert (-not $linux.Success -and $linux.Actions.Count -eq 2) 'Linux hook result JSON was corrupted or failed hook was ignored'
                 Assert ($linux.Actions[0].Details.Output.Trim() -eq 'linux:fixture:Check-out') 'Linux context or quoted filename failed'
                 Assert ($linux.Actions[1].Details.ExitCode -eq 7) 'Linux exit code was not recorded'
@@ -147,7 +147,7 @@ record_failure 'fixture failure'
                 $text = Get-LinuxDeployScript -AllUsers @($user) -Hooks $linuxHooks -MobileName fixture -RunId fixture-run -Disjoin -b64kt 'YWJj'
                 [IO.File]::WriteAllText($path, $text)
                 $json = & bash $path
-                $linux = ($json -join "`n") | ConvertFrom-Json
+                $linux = ConvertFrom-LinuxCsv ($json -join "`n")
                 $departure = @($linux.Actions | Where-Object Category -eq DomainDisjoin)
                 Assert (-not $linux.Success -and $departure[0].Status -eq 'Skipped') 'Check-out hook failure did not block Linux disjoin'
                 $script:cleanupMarker = Join-Path $fixture 'cleanup-ran'
@@ -158,7 +158,7 @@ record_failure 'fixture failure'
                 Assert (-not $text.Contains('mobile-logrotate') -and -not $text.Contains('daemon-reload')) 'Check-in still manages the retired Linux log service'
                 [IO.File]::WriteAllText($path, $text)
                 $json = & bash $path
-                $linux = ($json -join "`n") | ConvertFrom-Json
+                $linux = ConvertFrom-LinuxCsv ($json -join "`n")
                 Assert (-not $linux.Success -and -not (Test-Path $script:cleanupMarker)) 'Check-in hook failure did not block Linux cleanup'
             } finally { $env:PATH = $oldPath }
         }

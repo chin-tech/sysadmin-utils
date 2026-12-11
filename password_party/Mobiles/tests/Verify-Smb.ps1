@@ -6,7 +6,7 @@ New-Item -ItemType Directory $fixture | Out-Null
 $tokens = $null; $issues = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'MobileManager.psm1'), [ref]$tokens, [ref]$issues)
 if ($issues.Count) { throw ($issues.Message -join '; ') }
-$names = @('Edit-UserRight','Get-MobileSmbCredential','Get-MobileSmbWindowsNetwork','New-LinuxFsTabEntry','New-WindowsPostTask-Smb',
+$names = @('Get-LinuxCsvWriter', 'ConvertFrom-LinuxCsv', 'ConvertFrom-LinuxCsvTree', 'Edit-UserRight','Get-MobileSmbCredential','Get-MobileSmbWindowsNetwork','New-LinuxFsTabEntry','New-WindowsPostTask-Smb',
     'New-WindowsPostTask-UserRights','Get-PostDeployScript','New-LinuxTask-Smb','New-LinuxTask-SmbBoot','New-LinuxTask-RestoreSmbBoot',
     'ConvertTo-BashArgument','Get-LinuxResultHeader','Get-LinuxResultFooter','Register-MobileDeployment')
 $parts = $ast.EndBlock.Statements | Where-Object {
@@ -75,7 +75,7 @@ try {
         Assert ($script:newShare -eq 'D' -and ($script:granted -join ',') -eq 'C,D') 'Existing/new shares were not granted access'
         Assert ($script:staticCalls[0].Contains('address=10.5.6.7 mask=255.255.255.0 gateway=10.5.6.1 store=persistent')) 'Static address/prefix/gateway changed'
 
-        if ((Get-Command bash -ErrorAction SilentlyContinue) -and (Get-Command jq -ErrorAction SilentlyContinue)) {
+        if (Get-Command bash -ErrorAction SilentlyContinue) {
             $entries = (New-LinuxFsTabEntry WIN01 10.5.6.7 @('C','D')) -join "`n"
             $fstab = Join-Path $fixture 'fstab'
             $unrelated = '//10.9.8.7/OTHER /existing cifs defaults 0 0'
@@ -108,7 +108,7 @@ export -f ip nmcli dzdo mount.cifs
             $setupPath=Join-Path $fixture 'setup.sh'
             $scriptText=(Get-LinuxResultHeader)+"`n"+$mocks.Replace('__NETWORK__',"$fixture/network")+"`n"+$setup+"`n"+(Get-LinuxResultFooter)
             [IO.File]::WriteAllText($setupPath,$scriptText)
-            $reply=((& bash $setupPath) -join "`n") | ConvertFrom-Json
+            $reply=ConvertFrom-LinuxCsv ((& bash $setupPath) -join "`n")
             Assert ($LASTEXITCODE -eq 0 -and $reply.Success -and $reply.Actions[0].Status -eq 'Prepared') 'Linux preparation corrupted its host result or failed'
             Assert ($reply.Actions[0].Details.Contains('10.2.3.4/24') -and -not ($reply | ConvertTo-Json -Depth 5).Contains($script:password)) 'Linux network snapshot was lost or exposed a password'
             Assert ((Get-Content "$fixture/network" -Raw).Contains('ipv4.method manual ipv4.addresses 10.2.3.4/24 ipv4.gateway 10.2.3.1 ipv4.dns 10.2.3.2')) 'Linux current IP/gateway/DNS was not persisted'

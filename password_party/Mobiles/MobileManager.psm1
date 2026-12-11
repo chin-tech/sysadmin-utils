@@ -1918,12 +1918,14 @@ run_mobile_hook() {
         hook_status='Failed'
         record_failure "Hook '$hook_name': exit $hook_exit"
     fi
-    actions_json+=("$(jq -cn \
-        --arg name "$hook_name" --arg status "$hook_status" --arg sha "$hook_hash" --argjson code "$hook_exit" \
-        --arg started "$hook_started" --arg ended "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        --arg output "${hook_output:0:65536}" \
-        '{Category:"Hook", Name:$name, Status:$status,
-          Details:{Sha256:$sha, StartedUtc:$started, CompletedUtc:$ended, ExitCode:$code, Output:$output}}')")
+    local path="Actions.$action_count"
+    record_action Hook "$hook_name" "$hook_status"
+    csv_value "$path.Details.Sha256" string "$hook_hash"
+    csv_value "$path.Details.StartedUtc" string "$hook_started"
+    csv_value "$path.Details.CompletedUtc" string "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    csv_value "$path.Details.ExitCode" number "$hook_exit"
+    csv_value "$path.Details.Output" string "${hook_output:0:65536}"
+
 }
 
 '@
@@ -2079,7 +2081,9 @@ __BOOT__
 MOBILE_SMB_SETUP
 )"
 if [[ $? -eq 0 ]]; then
-    record_action 'SMB' 'Offline configuration (reboot required)' 'Prepared' "$(printf '%s' "$smb_details" | jq -Rs .)"
+    smb_path="Actions.$action_count"
+    record_action 'SMB' 'Offline configuration (reboot required)' 'Prepared'
+    csv_value "$smb_path.Details" string "$smb_details"
 else
     record_action 'SMB' 'Offline configuration' 'Failed'
     record_failure 'SMB preparation failed; review the host network, cifs-utils and boot configuration.'
@@ -2905,73 +2909,91 @@ fi
 "@
 }
 
+# Linux sends quoted CSV fields; the controller owns object/JSON construction.
+function Get-LinuxCsvWriter {
+    return @'
+export LC_ALL=C
+csv_value() {
+    local value="${3//\"/\"\"}"
+    printf '"%s","%s","%s"\n' "$1" "$2" "$value"
+}
+csv_list() {
+    local item index=0
+    csv_value "$1" array ''
+    while IFS= read -r -d '' item; do
+        csv_value "$1.$index" string "$item"
+        index=$((index+1))
+    done < "$2"
+}
+printf '"Path","Type","Value"\n'
+'@
+}
+
+function ConvertFrom-LinuxCsv([string]$Text) {
+    # Accept historical JSON responses too; journal files remain JSONL.
+    if ($Text.TrimStart().StartsWith('{')) { return ($Text | ConvertFrom-Json -ErrorAction Stop) }
+    if ($Text -notmatch '^"Path","Type","Value"\r?\n') { throw 'Missing Linux CSV header.' }
+    $tree = @{}
+    foreach ($row in @($Text | ConvertFrom-Csv -ErrorAction Stop)) {
+        if ($row.Path -notmatch '^[A-Za-z]\w*(\.(\w+))*$') { throw "Invalid Linux CSV field path '$($row.Path)'." }
+        $value = switch ($row.Type) {
+            'string' { $row.Value; break }
+            'number' { [double]::Parse($row.Value, [Globalization.CultureInfo]::InvariantCulture); break }
+            'bool' { [bool]::Parse($row.Value); break }
+            'null' { $null; break }
+            'array' { ,@(); break }
+            'json' { $row.Value | ConvertFrom-Json -ErrorAction Stop; break } # Old result files/structured task details.
+            default { throw "Unknown Linux CSV value type '$($row.Type)'." }
+        }
+        $keys = $row.Path.Split('.')
+        $parent = $tree
+        for ($i=0; $i -lt $keys.Count-1; $i++) {
+            if (-not ($parent[$keys[$i]] -is [System.Collections.IDictionary])) { $parent[$keys[$i]] = @{} }
+            $parent = $parent[$keys[$i]]
+        }
+        $parent[$keys[-1]] = $value
+    }
+    ConvertFrom-LinuxCsvTree $tree
+}
+
+function ConvertFrom-LinuxCsvTree($Value) {
+    if ($Value -isnot [System.Collections.IDictionary]) { return ,$Value }
+    if ($Value.Count -and @($Value.Keys | Where-Object { $_ -notmatch '^\d+$' }).Count -eq 0) {
+        return ,@($Value.Keys | Sort-Object { [int]$_ } | ForEach-Object { ConvertFrom-LinuxCsvTree $Value[$_] })
+    }
+    $object = [ordered]@{}
+    foreach ($key in $Value.Keys) { $object[$key] = ConvertFrom-LinuxCsvTree $Value[$key] }
+    [pscustomobject]$object
+}
+
 function Get-LinuxResultHeader([switch]$TextDetails) {
-    # Check-in historically records text details; check-out supports JSON details.
-    $format = if ($TextDetails) { 'text' } else { 'json' }
-    return (@'
-#!/usr/bin/env bash
+    $format = if ($TextDetails) { 'string' } else { 'json' }
+    return (Get-LinuxCsvWriter) + "`n" + (@'
 set -o pipefail
 action_details_format=__DETAILS_FORMAT__
-
-declare -a actions_json=()
-declare -a failures=()
-
+action_count=0
+failures=()
+csv_value Actions array ''
+csv_value Failures array ''
 record_action() {
-    local category="$1"
-    local name="$2"
-    local status="$3"
-    local details="${4:-}" details_option='--arg'
-    if [[ "$action_details_format" == json ]]; then
-        details="${4:-null}"
-        details_option='--argjson'
-    fi
-
-    actions_json+=( "$(jq -n \
-        --arg cat "$category" \
-        --arg name "$name" \
-        --arg stat "$status" \
-        "$details_option" det "$details" \
-        '{
-            Category: $cat,
-            Name: $name,
-            Status: $stat,
-            Details: (if $det == "" then null else $det end)
-        }'
-        )" )
+    local path="Actions.$action_count" details="${4:-}"
+    csv_value "$path.Category" string "$1"
+    csv_value "$path.Name" string "$2"
+    csv_value "$path.Status" string "$3"
+    if [[ -n "$details" ]]; then csv_value "$path.Details" "$action_details_format" "$details"
+    else csv_value "$path.Details" null ''; fi
+    action_count=$((action_count+1))
 }
-
-record_failure() {
-    failures+=("$1")
-}
-array_to_json() {
-    if (( $# == 0 )); then
-        printf '[]'
-    else
-        printf '%s\n' "$@" | jq -R . | jq -s .
-    fi
-}
+record_failure() { failures+=("$1"); }
 '@).Replace('__DETAILS_FORMAT__', $format)
 }
 
 function Get-LinuxResultFooter {
     return @'
-# --- Result Serialization ---
-
-final_actions="[$(IFS=,; echo "${actions_json[*]}")]"
-final_failures="$(array_to_json "${failures[@]}")"
-
-jq -n \
-    --arg hostname "$(hostname -s)" \
-    --argjson success "$([[ ${#failures[@]} -eq 0 ]] && echo true || echo false)" \
-    --argjson actions "$final_actions" \
-    --argjson failures "$final_failures" \
-    '{
-        HostName: $hostname,
-        Platform: "Linux",
-        Success: $success,
-        Actions: $actions,
-        Failures: $failures
-    }'
+csv_value HostName string "$(hostname -s)"
+csv_value Platform string Linux
+csv_value Success bool "$([[ ${#failures[@]} -eq 0 ]] && echo true || echo false)"
+for index in "${!failures[@]}"; do csv_value "Failures.$index" string "${failures[$index]}"; done
 '@
 }
 
@@ -3055,7 +3077,7 @@ fi
         $tasks.Add((New-LinuxTask-LeaveDomain -b64Ktab $b64kt))
     }
 
-    # Standardized JSON output
+    # Standardized CSV output
     $tasks.Add($footer)
 
     return ($tasks -join "`n`n")
@@ -3433,81 +3455,39 @@ function Get-WindowsInformationBlock {
 
 function Get-LinuxCollector-DiskSpace {
     return @'
-# Task: Disk Space
-
 disk_paths=('/')
-
-if [[ -d /mobiles/home ]]; then
-    disk_paths+=('/mobiles/home')
-fi
-
-disk_json="$(
-    df -Pk "${disk_paths[@]}" 2>/dev/null |
-        awk 'NR > 1 && !seen[$1]++ {
-            printf "%s|%s|%s|%s\n", $1, $2, $4, $6
-        }' |
-        jq -R -s '
-            split("\n") |
-            map(select(length > 0) | split("|") | {
-                Device: .[0],
-                TotalGB: ((.[1] | tonumber) / 1048576 * 100 | round / 100),
-                FreeGB: ((.[2] | tonumber) / 1048576 * 100 | round / 100),
-                MountPoint: .[3],
-                FreePercent: (if (.[1] | tonumber) > 0 then
-                    ((.[2] | tonumber) / (.[1] | tonumber) * 1000 | round / 10)
-                else 0 end)
-            })
-        '
-)"
+if [[ -d /mobiles/home ]]; then disk_paths+=('/mobiles/home'); fi
+csv_value Details.Disks array ''
+index=0
+while IFS='|' read -r device total free mount; do
+    path="Details.Disks.$index"
+    csv_value "$path.Device" string "$device"
+    csv_value "$path.MountPoint" string "$mount"
+    total_gb="$(awk -v n="$total" 'BEGIN {printf "%.2f", n/1048576}')"
+    free_gb="$(awk -v n="$free" 'BEGIN {printf "%.2f", n/1048576}')"
+    free_percent="$(awk -v f="$free" -v t="$total" 'BEGIN {printf "%.1f", (t>0 ? f/t*100 : 0)}')"
+    csv_value "$path.TotalGB" number "$total_gb"
+    csv_value "$path.FreeGB" number "$free_gb"
+    csv_value "$path.FreePercent" number "$free_percent"
+    if [[ "$mount" == / ]]; then csv_value Summary.DiskFreeGB number "$free_gb"; fi
+    index=$((index+1))
+done < <(df -Pk "${disk_paths[@]}" 2>/dev/null | awk 'NR>1 && !seen[$1]++ {printf "%s|%s|%s|%s\n", $1,$2,$4,$6}')
 '@
 }
 
 function Get-LinuxInformationScript {
-    $parts = [System.Collections.Generic.List[string]]::new()
-    $parts.Add('#!/usr/bin/env bash')
-    $parts.Add((Get-LinuxCollector-DiskSpace))
-
-    $parts.Add(@'
-hostname_value="$(hostname -s)"
-cores_value="$(nproc)"
-os=$(. /etc/os-release && echo "${ID^^}-${VERSION_ID}")
-kernel_value="$(uname -r)"
-
-clamav_value="$(clamscan -V 2>/dev/null | awk -F'/' '{print $NF}' | xargs -I{} date -d "{}" +'%Y/%m/%d' 2>/dev/null)"
-
-
-jq -n \
-    --arg hostname "$hostname_value" \
-    --arg os "$os" \
-    --arg kernel "$kernel_value" \
-    --argjson cores "$cores_value" \
-    --arg avDefs "$clamav_value" \
-    --argjson disks "$disk_json" \
-'
-{
-    HostName: $hostname,
-    Platform: $os,
-
-    Summary: {
-        Kernel: $kernel,
-        Cores: $cores,
-        AVDefs: $avDefs,
-        IvantiVersion: null,
-        IvantiServicesReady: null,
-        License: null,
-        DiskFreeGB: ($disks | map(select(.MountPoint == "/")) | first | .FreeGB),
-        DiskLow: ($disks | any(.LowSpace == true))
-    },
-
-    Details: {
-        Disks: $disks,
-        Ivanti: null
-    }
-}
-'
-'@)
-
-    return $parts -join "`n`n"
+    return (Get-LinuxCsvWriter) + "`n" + (Get-LinuxCollector-DiskSpace) + "`n" + @'
+csv_value HostName string "$(hostname -s)"
+csv_value Platform string "$(. /etc/os-release && echo "${ID^^}-${VERSION_ID}")"
+csv_value Summary.Kernel string "$(uname -r)"
+csv_value Summary.Cores number "$(nproc)"
+csv_value Summary.AVDefs string "$(clamscan -V 2>/dev/null | awk -F'/' '{print $NF}' | xargs -I{} date -d "{}" +'%Y/%m/%d' 2>/dev/null)"
+csv_value Summary.IvantiVersion null ''
+csv_value Summary.IvantiServicesReady null ''
+csv_value Summary.License null ''
+csv_value Summary.DiskLow bool false
+csv_value Details.Ivanti null ''
+'@
 }
 
 #endregion
@@ -3584,7 +3564,7 @@ function Invoke-InformationCollector([array]$winComputers, [array]$linComputers,
                 }
 
                 try {
-                    $p = $r.StdOut | ConvertFrom-Json
+                    $p = ConvertFrom-LinuxCsv $r.StdOut
                     [PSCustomObject]@{
                         HostName = $p.HostName
                         Platform = $p.Platform
@@ -3602,7 +3582,7 @@ function Invoke-InformationCollector([array]$winComputers, [array]$linComputers,
                         Success  = $false
                         Summary  = $null
                         Details  = $null
-                        Failures = @("Invalid JSON response: $($_.Exception.Message)")
+                        Failures = @("Invalid Linux response: $($_.Exception.Message)")
                     }
                 }
             }
@@ -3785,7 +3765,14 @@ function Get-WindowsScanState {
             $current=$job.State; $status='Starting'
         }
         $logs = if ($env:ProgramData) {
-            @(Get-ChildItem (Join-Path $env:ProgramData 'Symantec\Symantec Endpoint Protection\*\Data\Logs\AV\*') -File -ErrorAction SilentlyContinue |
+            $paths = @(
+                'Symantec\Symantec Endpoint Protection\*\Data\Logs\AV\*'
+                'Symantec\Symantec Endpoint Protection\Logs\*'
+                'Symantec\Symantec Endpoint Protection\Logs\AV\*'
+                'Symantec\Syamentec Endpoint Protection\Logs\*'
+                'Symantec\Syamentec Endpoint Protection\Logs\AV\*'
+            ) | ForEach-Object { Join-Path $env:ProgramData $_ }
+            @(Get-ChildItem -Path $paths -File -ErrorAction SilentlyContinue | Sort-Object FullName -Unique |
                     Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 3 | ForEach-Object {
                         $tail=(Get-Content $_.FullName -Tail 40 -ErrorAction SilentlyContinue) -join "`n"
                         [PSCustomObject]@{ Path=$_.FullName; ModifiedUtc=$_.LastWriteTimeUtc.ToString('o'); Tail=$tail.Substring(0,[Math]::Min(65536,$tail.Length)) }
@@ -3861,6 +3848,8 @@ function Get-LinuxScanScript($Options) {
     $prefix = @"
 export PATH=$(ConvertTo-BashArgument ($directories -join ':'))
 state_root=$(ConvertTo-BashArgument $root)
+legacy_run_dir=$(ConvertTo-BashArgument ([string]$Options.LegacyRunDirectory))
+legacy_unit=$(ConvertTo-BashArgument ([string]$Options.LegacyUnit))
 scan_paths=($(@($Options.LinuxScanPaths | ForEach-Object { ConvertTo-BashArgument $_ }) -join ' '))
 scan_timeout=$([int]$Options.ScanTimeoutMinutes * 60)
 start_scan=$(([bool]$Options.StartScan).ToString().ToLowerInvariant())
@@ -3870,32 +3859,45 @@ rescan=$(([bool]$Options.Rescan).ToString().ToLowerInvariant())
 set -o pipefail
 export LC_ALL=C
 umask 077
-for tool in jq flock; do command -v "$tool" >/dev/null || { echo "AV scan requires $tool; searched PATH=$PATH" >&2; exit 2; }; done
+command -v flock >/dev/null || { echo "AV scan requires flock; searched PATH=$PATH" >&2; exit 2; }
 mkdir -p "$state_root" && chmod 700 "$state_root" || exit 2
 exec 9> "$state_root/dispatch.lock"
-# Scan execution only writes text files. Convert them to JSON once, when reporting.
 read_scan() {
-    local dir="$1"
-    if [[ ! -f "$dir/status" ]]; then [[ ! -f "$dir/result.json" ]] || cat "$dir/result.json"; return; fi
-    jq -n --arg directory "$dir" --arg status "$(cat "$dir/status")" \
-        --arg started "$(cat "$dir/started-utc")" --arg ended "$(cat "$dir/completed-utc")" \
-        --arg code "$(cat "$dir/exit-code")" --arg version "$(cat "$dir/definition-version")" \
-        --rawfile paths "$dir/scan-paths" --rawfile excluded "$dir/excluded-nfs" \
-        --arg stdout "$(head -c 65536 "$dir/stdout.txt")" --arg stderr "$(head -c 65536 "$dir/stderr.txt")" '
-        {RunDirectory:$directory,Status:$status,StartedUtc:$started,CompletedUtc:$ended,
-         ExitCode:(if $code=="" then null else ($code|tonumber) end),DefinitionVersion:$version,
-         ScanPaths:($paths|split("\u0000")|map(select(length>0))),ExcludedNfsMounts:($excluded|split("\u0000")|map(select(length>0))|unique),
-         LogPath:($directory+"/clamav.log"),StdOut:$stdout,StdErr:$stderr}'
+    local dir="$1" path="$2" code
+    if [[ ! -f "$dir/status" ]]; then
+        if [[ -f "$dir/result.json" ]]; then csv_value "$path" json "$(cat "$dir/result.json")"; fi
+        return
+    fi
+    csv_value "$path.RunDirectory" string "$dir"
+    csv_value "$path.Status" string "$(cat "$dir/status")"
+    csv_value "$path.StartedUtc" string "$(cat "$dir/started-utc")"
+    csv_value "$path.CompletedUtc" string "$(cat "$dir/completed-utc")"
+    code="$(cat "$dir/exit-code")"
+    if [[ -n "$code" ]]; then csv_value "$path.ExitCode" number "$code"; else csv_value "$path.ExitCode" null ''; fi
+    csv_value "$path.DefinitionVersion" string "$(cat "$dir/definition-version")"
+    csv_list "$path.ScanPaths" "$dir/scan-paths"
+    csv_list "$path.ExcludedNfsMounts" <(sort -zu "$dir/excluded-nfs")
+    csv_value "$path.LogPath" string "$dir/clamav.log"
+    csv_value "$path.StdOut" string "$(head -c 65536 "$dir/stdout.txt")"
+    csv_value "$path.StdErr" string "$(head -c 65536 "$dir/stderr.txt")"
 }
 version="$(clamscan --version 2>/dev/null)"
 definition_date="$(date -u -d "${version##*/}" +%F 2>/dev/null)"
-run_dir=''; unit=''; current=null; previous=null
-if [[ -f "$state_root/latest" ]]; then run_dir="$(cat "$state_root/latest")"; unit="mobiles-preflight-av-$(basename "$run_dir").service"
-elif [[ -f "$state_root/latest.json" ]]; then run_dir="$(jq -r .RunDirectory "$state_root/latest.json")"; unit="$(jq -r .Unit "$state_root/latest.json")"; fi
-if [[ -n "$run_dir" ]]; then current="$(read_scan "$run_dir")"; fi
-if [[ -f "$state_root/completed" ]]; then previous="$(read_scan "$(cat "$state_root/completed")")"
-elif [[ -f "$state_root/completed.json" ]]; then previous="$(cat "$state_root/completed.json")"; fi
-status="$(printf '%s' "$current" | jq -r '.Status // "NotStarted"')"
+run_dir=''; unit=''; status=NotStarted
+csv_value Scan.Current null ''
+csv_value Scan.LastCompleted null ''
+if [[ -f "$state_root/latest" ]]; then run_dir="$(cat "$state_root/latest")"
+elif [[ -n "$legacy_run_dir" ]]; then run_dir="$legacy_run_dir"
+elif [[ -f "$state_root/latest.json" ]]; then
+    # Let PowerShell read the historical JSON pointer; do not parse JSON in Bash.
+    csv_value Scan.LegacyLatest json "$(cat "$state_root/latest.json")"
+    status=LegacyIndex
+fi
+if [[ -n "$run_dir" ]]; then
+    unit="${legacy_unit:-mobiles-preflight-av-$(basename "$run_dir").service}"
+    if [[ -f "$run_dir/status" ]]; then status="$(cat "$run_dir/status")"
+    elif [[ -f "$run_dir/result.json" ]]; then status=Legacy; fi
+fi
 active=false
 if [[ -n "$unit" ]] && systemctl show -p ActiveState "$unit" 2>/dev/null | grep -Eq '^ActiveState=(active|activating|reloading)$'; then active=true; fi
 for pid in $(pgrep -x clamscan 2>/dev/null); do
@@ -3904,12 +3906,12 @@ for pid in $(pgrep -x clamscan 2>/dev/null); do
 done
 if [[ "$active" == true ]]; then status=Running
 elif [[ "$status" == Starting || "$status" == Running ]]; then
-    started="$(printf '%s' "$current" | jq -r '.StartedUtc // ""')"
+    started="$(cat "$run_dir/started-utc")"
     started_epoch="$(date -u -d "$started" +%s 2>/dev/null || echo 0)"
     if [[ "$status" == Running ]] || (( $(date -u +%s) - started_epoch > 60 )); then status=Interrupted; fi
 fi
 if ! flock -n 9; then status=Starting
-elif [[ "$start_scan" == true && "$status" != Running && "$status" != Starting && ( "$rescan" == true || "$status" == NotStarted ) ]]; then
+elif [[ "$start_scan" == true && "$status" != LegacyIndex && "$status" != Running && "$status" != Starting && ( "$rescan" == true || "$status" == NotStarted ) ]]; then
     run_dir="$(mktemp -d "$state_root/run-XXXXXXXXXX")" || exit 2
     unit="mobiles-preflight-av-$(basename "$run_dir").service"
     declare -p scan_paths scan_timeout PATH > "$run_dir/options.sh"
@@ -3926,16 +3928,21 @@ MOBILE_CLAM_WORKER
     mv -f "$state_root/latest.tmp" "$state_root/latest"
     if systemd-run --unit="$unit" /bin/bash "$run_dir/worker.sh" "$run_dir" > "$run_dir/dispatch-out.txt" 2> "$run_dir/stderr.txt"; then status=Starting
     else status=Failed; printf 'Failed\n' > "$run_dir/status"; fi
-    current="$(read_scan "$run_dir")"
 fi
-jq -n --arg host "$(hostname -s)" --arg date "$definition_date" --arg version "$version" \
-    --arg status "$status" --arg directory "$state_root" --argjson current "$current" --argjson previous "$previous" '
-    {HostName:$host,Platform:"Linux",DefinitionDate:$date,DefinitionVersion:$version,
-     Scan:{Status:$status,StateDirectory:$directory,Current:$current,LastCompleted:$previous}}'
+if [[ -n "$run_dir" ]]; then read_scan "$run_dir" Scan.Current; fi
+if [[ -f "$state_root/completed" ]]; then read_scan "$(cat "$state_root/completed")" Scan.LastCompleted
+elif [[ -f "$state_root/completed.json" ]]; then csv_value Scan.LastCompleted json "$(cat "$state_root/completed.json")"; fi
+csv_value HostName string "$(hostname -s)"
+csv_value Platform string Linux
+csv_value DefinitionDate string "$definition_date"
+csv_value DefinitionVersion string "$version"
+csv_value Scan.Status string "$status"
+csv_value Scan.Active bool "$active"
+csv_value Scan.StateDirectory string "$state_root"
 '@
     $worker = if ($Options.StartScan) { Get-LinuxScanWorker } else { '' }
     $delimiter='MOBILE_PREFLIGHT_'+[guid]::NewGuid().ToString('N')
-    ("dzdo bash <<'$delimiter'`n"+$prefix+"`n"+$body+"`n"+$worker+"`n"+$after+"`n$delimiter`n").Replace("`r`n","`n")
+    ("dzdo bash <<'$delimiter'`n"+$prefix+"`n"+(Get-LinuxCsvWriter)+"`n"+$body+"`n"+$worker+"`n"+$after+"`n$delimiter`n").Replace("`r`n","`n")
 }
 
 # Query first; only the controller decides whether definitions permit a new scan.
@@ -3949,6 +3956,8 @@ function Invoke-MobileScanQuery([string]$Platform, [array]$Computers, $Options, 
         } else { $raw=@(Invoke-Linux -Computers $Computers -Script (Get-LinuxScanScript $request) -KeyPath $script:Config.SSHKeyPath) }
     } catch { $transportError=$_.Exception.Message }
     foreach ($computer in $Computers) {
+        $request=$Options.PSObject.Copy()
+        $request | Add-Member StartScan ([bool]$StartScan) -Force
         try {
             if ($Platform -eq 'Windows') {
                 $result=$raw | Where-Object PSComputerName -eq $computer | Select-Object -First 1
@@ -3960,7 +3969,23 @@ function Invoke-MobileScanQuery([string]$Platform, [array]$Computers, $Options, 
                 $response=$raw | Where-Object Target -eq $computer | Select-Object -First 1
                 if (-not $response) { throw "No scan result returned. $transportError" }
                 if ($response.ExitCode -ne 0) { throw "SSH exited $($response.ExitCode): $($response.StdErr)" }
-                $result=$response.StdOut | ConvertFrom-Json -ErrorAction Stop
+                $result=ConvertFrom-LinuxCsv $response.StdOut
+                if ($result.Scan.LegacyLatest) {
+                    $request | Add-Member -NotePropertyMembers @{ LegacyRunDirectory=[string]$result.Scan.LegacyLatest.RunDirectory; LegacyUnit=[string]$result.Scan.LegacyLatest.Unit } -Force
+                    if (-not $request.LegacyRunDirectory.StartsWith('/')) { throw 'Invalid historical scan run directory.' }
+                    $response=Invoke-Linux -Computers @($computer) -Script (Get-LinuxScanScript $request) -KeyPath $script:Config.SSHKeyPath
+                    if ($response.ExitCode -ne 0) { throw "SSH exited $($response.ExitCode): $($response.StdErr)" }
+                    $result=ConvertFrom-LinuxCsv $response.StdOut
+                }
+                if ($result.Scan.Status -eq 'Legacy') {
+                    $status=$result.Scan.Current.Status
+                    if ($status -eq 'Running') { $status='Interrupted' }
+                    elseif ($status -eq 'Starting') {
+                        $started=[datetime]::MinValue
+                        if (-not [datetime]::TryParse([string]$result.Scan.Current.StartedUtc, [ref]$started) -or ([datetime]::UtcNow-$started.ToUniversalTime()).TotalSeconds -gt 60) { $status='Interrupted' }
+                    }
+                    $result.Scan.Status=$status
+                }
             }
             [PSCustomObject]@{ Target=$computer; Result=$result; Error=$null }
         } catch { [PSCustomObject]@{ Target=$computer; Result=$null; Error=$_.Exception.Message } }
@@ -4585,11 +4610,11 @@ function ConvertFrom-LinuxDeploymentResult([array]$Results) {
     foreach ($result in $Results) {
         if ($result.ExitCode -eq 0 -and $result.StdOut) {
             try {
-                $result.StdOut | ConvertFrom-Json -ErrorAction Stop
+                ConvertFrom-LinuxCsv $result.StdOut
                 continue
-            } catch { $message = "Invalid JSON response: $($_.Exception.Message)" }
+            } catch { $message = "Invalid Linux response: $($_.Exception.Message)" }
         } elseif ($result.StdErr) { $message = $result.StdErr }
-        else { $message = "SSH exited with code $($result.ExitCode) without a JSON result." }
+        else { $message = "SSH exited with code $($result.ExitCode) without a result." }
         [PSCustomObject]@{
             HostName = $result.Target; Platform = 'Linux'; Success = $false
             Actions = @(); Failures = @($message)

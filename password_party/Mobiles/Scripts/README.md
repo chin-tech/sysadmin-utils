@@ -8,7 +8,7 @@ Put self-contained scripts directly in these folders:
 
 Windows hosts receive only `.ps1` files. Linux hosts receive only `.sh` files. Other files and subdirectories are ignored. Scripts run in filename order; names such as `10-configure.ps1` and `20-verify.ps1` make the order clear. Discovery snapshots the content once per procedure run, so every applicable host receives the same version even if the local files change during deployment. Script hashes identify the executed snapshots in the audit log. Linux CRLF line endings are normalized to LF before hashing/execution.
 
-Hooks run on each target, not on the administrator machine. PowerShell uses a separate noninteractive process in the WinRM account context. Linux uses a separate Bash process via `dzdo`. Linux targets need `bash`, `base64`, and `jq`. Hooks run synchronously without an automatic timeout; put a timeout inside an individual hook if needed. A PowerShell error or nonzero exit code, or a nonzero Bash exit code, fails that hook. All selected hooks are attempted; failure blocks check-out domain departure or check-in built-in cleanup on that host.
+Hooks run on each target, not on the administrator machine. PowerShell uses a separate noninteractive process in the WinRM account context. Linux uses a separate Bash process via `dzdo`. Linux targets need `bash` and `base64`; no JSON utility or Python interpreter is required. Hooks run synchronously without an automatic timeout; put a timeout inside an individual hook if needed. A PowerShell error or nonzero exit code, or a nonzero Bash exit code, fails that hook. All selected hooks are attempted; failure blocks check-out domain departure or check-in built-in cleanup on that host.
 
 Each script receives these environment variables:
 

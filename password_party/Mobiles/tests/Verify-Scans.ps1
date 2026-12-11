@@ -6,7 +6,7 @@ New-Item -ItemType Directory -Path $fixture | Out-Null
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'MobileManager.psm1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join '; ') }
-$names = @('Get-MobileTerminalWidth', 'Write-MobileCenteredText', 'Write-MobileTable', 'Read-WindowsScan','Invoke-MobileScanQuery','Get-MobileScanOutcome','Get-MobileScanEvidence','New-TaskXML', 'ConvertTo-Base64', 'Start-WindowsScanJob', 'Get-WindowsScanWorker', 'Get-WindowsScanState', 'Get-LinuxScanWorker', 'Get-MobileDefinitionAssessment', 'Get-WindowsScanBlock', 'Get-LinuxScanScript', 'Invoke-MobileScan',
+$names = @('Get-LinuxCsvWriter', 'ConvertFrom-LinuxCsv', 'ConvertFrom-LinuxCsvTree', 'Get-MobileTerminalWidth', 'Write-MobileCenteredText', 'Write-MobileTable', 'Read-WindowsScan','Invoke-MobileScanQuery','Get-MobileScanOutcome','Get-MobileScanEvidence','New-TaskXML', 'ConvertTo-Base64', 'Start-WindowsScanJob', 'Get-WindowsScanWorker', 'Get-WindowsScanState', 'Get-LinuxScanWorker', 'Get-MobileDefinitionAssessment', 'Get-WindowsScanBlock', 'Get-LinuxScanScript', 'Invoke-MobileScan',
     'Get-WindowsCollector-Registry', 'Get-WindowsCollector-Symantec',
     'ConvertTo-BashArgument', 'New-MobileRunLog', 'Write-MobileRunEvent', 'Format-MobileRunEvent', 'ConvertTo-MobileLogLines')
 $source = $ast.EndBlock.Statements | Where-Object {
@@ -34,12 +34,12 @@ try {
             SymantecScanName = ''; SymantecScanExecutable = ''
         }
         Assert ((Get-LinuxScanScript $options).Contains('/usr/local/bin')) 'Older configuration did not receive default tool directories'
-        if ((Get-Command bash -ErrorAction SilentlyContinue) -and (Get-Command jq -ErrorAction SilentlyContinue)) {
+        if (Get-Command bash -ErrorAction SilentlyContinue) {
             $tools = Join-Path $fixture 'tools'
             New-Item -ItemType Directory -Path $tools | Out-Null
             [IO.File]::WriteAllText("$tools/dzdo", "#!/usr/bin/env bash`nexport PATH=/usr/bin:/bin`nexec `"`$@`"`n")
-            $realJq = (Get-Command jq -CommandType Application).Source
-            [IO.File]::WriteAllText("$tools/jq", "#!/bin/bash`nexec $(ConvertTo-BashArgument $realJq) " + '"$@"' + "`n")
+            # A failing substitute proves no reader/worker still invokes jq.
+            [IO.File]::WriteAllText("$tools/jq", "#!/bin/sh`necho 'jq must not be called' >&2`nexit 99`n")
             [IO.File]::WriteAllText("$tools/clamscan", @'
 #!/usr/bin/env bash
 if [[ "$1" == '--version' ]]; then
@@ -67,7 +67,7 @@ if [[ -n "$state" && "$state" != Z* ]]; then echo ActiveState=active; else echo 
             [IO.File]::WriteAllText("$tools/DoScan.exe", "#!/usr/bin/env bash`necho fixture-sep-output`nexit `${MOBILE_TEST_SEP_CODE:-0}`n")
             Get-ChildItem $tools -File | ForEach-Object { & chmod +x $_.FullName }
             $environmentNames = @('PATH', 'MOBILE_TEST_SCAN_ARGS', 'MOBILE_TEST_SCAN_CODE', 'MOBILE_TEST_SCAN_DELAY',
-                'MOBILE_TEST_DISPATCHES', 'MOBILE_TEST_WORKER_PID', 'MOBILE_TEST_SEP_CODE', 'MOBILE_TEST_DEFINITION_DATE')
+                'MOBILE_TEST_DISPATCHES', 'MOBILE_TEST_WORKER_PID', 'MOBILE_TEST_SEP_CODE', 'MOBILE_TEST_DEFINITION_DATE', 'ProgramData')
             $savedEnvironment = @{}
             foreach ($name in $environmentNames) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name) }
             try {
@@ -204,6 +204,20 @@ if [[ -n "$state" && "$state" != Z* ]]; then echo ActiveState=active; else echo 
                 }
                 Assert ($linux.ScanStatus -eq 'Failed' -and -not (Test-Path $env:MOBILE_TEST_SCAN_ARGS)) 'Scanner ran despite failed NFS discovery'
 
+                # Historical JSON pointers/results are interpreted on the controller, never by jq.
+                $legacyRoot="$fixture/linux-legacy"
+                $legacyRun="$legacyRoot/run-fixture"
+                New-Item -ItemType Directory $legacyRun -Force | Out-Null
+                @{ RunDirectory=$legacyRun; Unit='legacy-scan.service' } | ConvertTo-Json | Set-Content "$legacyRoot/latest.json"
+                @{ Status='Clean'; DefinitionVersion='fixture legacy'; ScanPaths=@('/fixture') } | ConvertTo-Json | Set-Content "$legacyRun/result.json"
+                @{ Status='Clean' } | ConvertTo-Json | Set-Content "$legacyRoot/completed.json"
+                $textRoot=$options.LinuxScanStateDirectory
+                $options.LinuxScanStateDirectory=$legacyRoot
+                $legacy=Query-LinuxScan
+                Assert ($legacy.ScanStatus -eq 'Clean' -and $legacy.LastScanStatus -eq 'Clean') 'Legacy JSON scan history was lost without jq'
+                Assert (-not (Test-Path "$legacyRoot/latest")) 'Legacy read rewrote scan state'
+                $options.LinuxScanStateDirectory=$textRoot
+
                 # Run the actual Windows worker with a fake executable, without Task Scheduler.
                 $runDirectory = "$fixture/windows-state/fixture-run"
                 New-Item -ItemType Directory -Path $runDirectory -Force | Out-Null
@@ -260,6 +274,14 @@ if [[ -n "$state" && "$state" != Z* ]]; then echo ActiveState=active; else echo 
                 $completed | ConvertTo-Json -Depth 8 | Set-Content "$runDirectory/result.json"
                 $completed | ConvertTo-Json -Depth 8 | Set-Content "$fixture/windows-state/completed.json"
                 @{ RunDirectory = $runDirectory } | ConvertTo-Json | Set-Content "$fixture/windows-state/latest.json"
+                $env:ProgramData="$fixture/programdata"
+                $directLogs=Join-Path $env:ProgramData 'Symantec/Symantec Endpoint Protection/Logs'
+                $versionedLogs=Join-Path $env:ProgramData 'Symantec/Symantec Endpoint Protection/CurrentVersion/Data/Logs/AV'
+                $spelledLogs=Join-Path $env:ProgramData 'Symantec/Syamentec Endpoint Protection/Logs'
+                New-Item -ItemType Directory $directLogs,$versionedLogs,$spelledLogs -Force | Out-Null
+                Set-Content (Join-Path $directLogs 'direct.log') 'direct scan fixture'
+                Set-Content (Join-Path $versionedLogs 'native.log') 'versioned scan fixture'
+                Set-Content (Join-Path $spelledLogs 'site.log') 'site scan fixture'
                 $script:nativeScanStatus = 4
                 function Get-ItemProperty { [CmdletBinding()] param($LiteralPath)
                     [pscustomobject]@{ LatestVirusDefsDate = $today; LatestVirusDefsRevision = 1; Version = 'fixture'
@@ -311,6 +333,8 @@ if [[ -n "$state" && "$state" != Z* ]]; then echo ActiveState=active; else echo 
                     Assert ($scan.ScanStatus -eq 'BlockedDefinitions' -and $script:windowsDispatches -eq 0) 'Windows dispatched with stale/unknown/future definitions'
                 }
                 $options.Force = $true
+                $logReport=Get-WindowsScanState -Options $options -Worker (Get-WindowsScanWorker)
+                Assert ($logReport.LatestAVLogs.Count -eq 3 -and @($logReport.LatestAVLogs | Where-Object { $_.Tail -match 'scan fixture' }).Count -eq 3) 'Symantec direct/versioned/site log paths were not included'
                 $scan = Query-WindowsScan
                 $options.Force = $false
                 Assert ($scan.ScanStatus -eq 'Starting' -and $script:windowsDispatches -eq 1) 'Windows did not dispatch a missing scan'
