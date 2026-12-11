@@ -58,3 +58,11 @@ Normal setup stops on AD/SYSVOL version mismatches or malformed state instead of
 A `Mobiles.publish-pending` marker is written before policy files are updated and removed after AD publication succeeds. If publication is interrupted, the next normal run stops with instructions to use `-ForceGpoRefresh`, so partially published content cannot be mistaken for a successful no-op. Publication across files and AD is not transactional; do not edit the same GPO concurrently through another setup process or GPMC, and allow normal AD/SYSVOL replication after changes.
 
 The upper 16-bit user revision advances while the lower computer revision is retained; rollover skips zero, following [Microsoft's GPO version update rules](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gpol/70fd86b1-926a-4dcf-9ce7-6f9d2149c20d). Valid `gpt.ini` sections/keys and existing ANSI bytes outside the version value are preserved.
+
+## Shared default administrators
+
+Run `.\Mobiles.ps1 -AddAdmins` to review and add/update the users included by every mobile. Search for a user, choose **Admin** or **ISSO**, then enter another user or press Enter to finish. Existing matching users are updated rather than duplicated; escaping the picker skips the entry. The command edits definitions only: it does not grant GPO access or provision any endpoint accounts.
+
+The configured `mobileDefaultUsers` location defaults to `MobileRoot/.default`. It can be an existing CSV file or a directory of CSV files. New users in directory configurations go into `admins.csv`; updates stay in the file where that user was found, retaining other rows. A missing path is treated as a directory and created only when saving an entry. The editor writes username/groups/fullname columns and accepts older name columns when reading existing lists. Duplicate users across defaults files are reported for manual resolution.
+
+The existing Admin role produces `.admin` Windows accounts and ISSO produces `.isso`; Linux uses the existing `.local` account mapping and role priorities. Editing the shared list affects subsequent reads/deployments of every mobile, including existing definitions. It does not rename or remove accounts already created on hosts. `Get-Help Add-MobileAdmins -Full` describes direct module usage.

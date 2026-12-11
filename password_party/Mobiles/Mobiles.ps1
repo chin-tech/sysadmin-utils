@@ -13,6 +13,7 @@ access cleanup, -Remove deletes the finished mobile definition.
 Commands and their options:
   No command / -Info [Name]      Overview; -Full queries host telemetry.
   -New                          Interactive definition builder; no Name argument.
+  -AddAdmins                    Add/update shared default Admin/ISSO users for all mobiles.
   -Remove Name                  Delete only the saved definition; -WhatIf previews it.
                                 Complete check-in/GPO access cleanup first if needed.
   -Scan Name                    Start eligible scans or show running/latest results.
@@ -57,6 +58,8 @@ Check out the named mobile. Preparing a deployment does not leave the domain unl
 Check in the named mobile and remove managed accounts/tasks. Add -Archive to retain home data in archives.
 .PARAMETER Scan
 Run/status AV scans independently of check-out. Definition age and scope come from the Preflight configuration.
+.PARAMETER AddAdmins
+Edit the shared default-admin list with user lookup and an Admin/ISSO role picker. No mobile name or host deployment is involved.
 .PARAMETER New
 Interactively select users and computers, then save a mobile definition.
 .PARAMETER Remove
@@ -71,6 +74,9 @@ Show this help without reading cfg.psd1 or importing the deployment module.
 .EXAMPLE
 .\Initialize-Mobiles.ps1 -DryRun
 Preview administrator setup. Review SETUP.md before applying it.
+.EXAMPLE
+.\Mobiles.ps1 -AddAdmins
+Add/update shared default admins. Current role suffixes are .admin and .isso.
 .EXAMPLE
 .\Mobiles.ps1 -New
 Build a new mobile definition interactively; this does not deploy it.
@@ -156,11 +162,11 @@ dynamicparam {
     # Keep discovery local: completing a command must not import the module,
     # read site configuration, or contact endpoints.
     $mode = 'Info'
-    foreach ($command in @('Help', 'Info', 'RegisterDeployment', 'UnRegisterDeployment', 'Scan', 'New', 'GPO', 'Remove')) {
+    foreach ($command in @('Help', 'Info', 'RegisterDeployment', 'UnRegisterDeployment', 'Scan', 'New', 'AddAdmins', 'GPO', 'Remove')) {
         if ($PSBoundParameters.ContainsKey($command)) { $mode = $command; break }
     }
     $options = switch ($mode) {
-        'Info' { [ordered]@{ Full = [switch] } }
+        'Info' { [ordered]@{ Full = [switch]; AddAdmins = [switch] } }
         'RegisterDeployment' { [ordered]@{
             SmbHost = [string]
             Disjoin = [switch]
@@ -178,7 +184,8 @@ dynamicparam {
     foreach ($option in $options.Keys) {
         $attributes = [System.Collections.ObjectModel.Collection[System.Attribute]]::new()
         $parameter = [System.Management.Automation.ParameterAttribute]::new()
-        $parameter.ParameterSetName = if ($mode -eq 'Remove') { 'RemoveMobile' } else { $mode }
+        $parameter.ParameterSetName = if ($mode -eq 'Remove') { 'RemoveMobile' } elseif ($option -eq 'AddAdmins') { 'AddAdmins' } else { $mode }
+        if ($option -eq 'AddAdmins') { $parameter.Mandatory = $true }
         $attributes.Add($parameter)
         $parameters.Add($option, [System.Management.Automation.RuntimeDefinedParameter]::new($option, $options[$option], $attributes))
     }
@@ -238,6 +245,7 @@ end {
             if ($PSBoundParameters.ContainsKey('WhatIf')) { $commandOptions.WhatIf = $PSBoundParameters['WhatIf'] }
             Remove-MobileDeployment -MobileName $Name @commandOptions
         }
+        'AddAdmins' { if ($PSBoundParameters['AddAdmins']) { Add-MobileAdmins @commandOptions } }
         'NewMobile' { New-MobileDeployment @commandOptions }
     }
 }

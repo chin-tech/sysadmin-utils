@@ -11,7 +11,7 @@ $issues = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $root 'MobileManager.psm1'), [ref]$tokens, [ref]$issues)
 if ($issues.Count) { throw ($issues.Message -join "`n") }
-$names = @('Get-LinuxCsvWriter', 'ConvertFrom-LinuxCsv', 'ConvertFrom-LinuxCsvTree', 'Get-LinuxDeploymentUsers', 'Get-LinuxResultHeader', 'Get-LinuxResultFooter', 'ConvertFrom-WindowsDeploymentResult', 'ConvertFrom-LinuxDeploymentResult', 'Test-DeploymentTaskPlan', 'Get-DeploymentTaskSelection', 'Set-MobileConfig', 'Remove-MobileDeployment', 'Write-MobileFile', 'Get-MobileData', 'Set-Groups',
+$names = @('Get-LinuxCsvWriter', 'ConvertFrom-LinuxCsv', 'ConvertFrom-LinuxCsvTree', 'Get-LinuxDeploymentUsers', 'Get-LinuxResultHeader', 'Get-LinuxResultFooter', 'ConvertFrom-WindowsDeploymentResult', 'ConvertFrom-LinuxDeploymentResult', 'Test-DeploymentTaskPlan', 'Get-DeploymentTaskSelection', 'Set-MobileConfig', 'Remove-MobileDeployment', 'Write-MobileFile', 'Get-MobileDefaultUsers', 'Get-MobileData', 'Set-Groups',
     'Resolve-GroupType', 'Get-LinuxDeployScript', 'New-LinuxTask-LeaveDomain', 'ConvertTo-BashArgument')
 $parts = @($ast.FindAll({ param($node)
     ($node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $names) -or

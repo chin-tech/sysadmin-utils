@@ -1226,7 +1226,7 @@ avoid exporting the complete object to a public log.
 .PARAMETER MobileName
 Definition name, or omit to enumerate mobiles.
 .PARAMETER defaultUserpath
-Configured default user-definition file.
+Shared default-user CSV file or directory.
 .PARAMETER mobileEntriesPath
 Directory containing mobile definitions.
 .PARAMETER fallbackPass
@@ -1303,7 +1303,7 @@ Inspect hosts and definition users without displaying expanded credential fields
         throw 'Mobile name must be a simple filename using letters, digits, dots, underscores, or hyphens.'
     }
     ## Default users
-    $result.DefaultUsers = @(Get-ChildItem -File -Force -LiteralPath $defaultUserpath | Get-Content | ConvertFrom-Csv)
+    $result.DefaultUsers = @(Get-MobileDefaultUsers $defaultUserpath)
     Write-Debug " default user parsing: $($result.DefaultUsers)"
 
 
@@ -1488,6 +1488,89 @@ Delete the saved definition; other deployment data and endpoint state are retain
     }
 }
 
+function Resolve-MobileUserInput([string]$SearchTerm) {
+    $matches = @(Find-ADUserMatch -SearchTerm $SearchTerm)
+    $user = $matches | Where-Object UserName -eq $SearchTerm | Select-Object -First 1
+    if (-not $user -and $matches.Count -gt 1) {
+        $user = Show-TerminalSinglePicker -Title "Select user for '$SearchTerm'" -Options $matches -DisplayProperty DisplayText
+    } elseif (-not $user -and $matches.Count -eq 1) {
+        if ((Read-Host "Did you mean '$($matches[0].FullName)' ($($matches[0].UserName))? (y/n)") -match '^(y|yes)$') { $user = $matches[0] }
+    }
+    if ($user) { return [pscustomobject]@{ UserName=$user.UserName; FullName=$user.FullName } }
+    if ($matches.Count) { return } # Declined/escaped a match: do not silently add the search term.
+    if ((Read-Host "User '$SearchTerm' was not found in AD. Add as a non-domain user? (y/n)") -notmatch '^(y|yes)$') { return }
+    [pscustomobject]@{ UserName=$SearchTerm; FullName=(Read-Host "Full name for '$SearchTerm' (optional)").Trim() }
+}
+
+function Get-MobileDefaultUsers([string]$Path) {
+    foreach ($file in (Get-ChildItem -LiteralPath $Path -File -Force -ErrorAction Stop | Sort-Object Name)) {
+        # Read each CSV separately so a second file's header never becomes a user row.
+        foreach ($row in (Import-Csv -LiteralPath $file.FullName -Encoding UTF8 -ErrorAction Stop)) {
+            if ([string]::IsNullOrWhiteSpace($row.username)) { throw "Default user row in '$($file.FullName)' has no username." }
+            [pscustomobject]@{
+                UserName=$row.username; Groups=@($row.groups -split ';' | Where-Object { $_ })
+                Name=if ($row.fullname) { $row.fullname } else { $row.name }
+                SourcePath=$file.FullName
+            }
+        }
+    }
+}
+
+function Add-MobileAdmins {
+<#
+.SYNOPSIS
+Interactively add or update the shared default-admin list.
+.DESCRIPTION
+Select a user and one exclusive role, Admin or ISSO. These defaults are included by
+every mobile when it is read; this command does not edit mobile definitions or
+provision accounts on hosts. Existing users are updated in their source CSV; new
+users are appended to admins.csv when the configured defaults path is a directory.
+A configured single CSV file is also supported. Other users/files are retained.
+The existing role metadata produces .admin and .isso Windows names; this command
+does not rename previously deployed accounts. Linux names follow the existing .local mapping.
+.PARAMETER DefaultUsersPath
+Shared CSV file or directory, defaulting to mobileDefaultUsers in configuration.
+.EXAMPLE
+Add-MobileAdmins
+Review the shared defaults, then add/update users with the AD lookup and role picker.
+#>
+    [CmdletBinding()]
+    param([ValidateNotNullOrEmpty()][string]$DefaultUsersPath = $script:Config.mobileDefaultUsers)
+
+    $DefaultUsersPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DefaultUsersPath)
+    $roles = @('Admin','ISSO') | ForEach-Object {
+        $role = [GroupType]$_
+        [pscustomobject]@{ Role=$_; DisplayText="$_ (.$($script:GroupMetadata[$role].Suffix))" }
+    }
+    $defaults = if (Test-Path -LiteralPath $DefaultUsersPath) { @(Get-MobileDefaultUsers $DefaultUsersPath) } else { @() }
+    Write-Host "`nShared default admins: $DefaultUsersPath" -ForegroundColor Cyan
+    foreach ($entry in $defaults) { Write-Host "  $($entry.UserName) [$($entry.Groups -join ';')] $($entry.Name)" }
+    while ($true) {
+        $search = (Read-Host 'Admin username/search term (Enter to finish)').Trim()
+        if (-not $search) { break }
+        $user = Resolve-MobileUserInput $search
+        if (-not $user) { continue }
+        $role = Show-TerminalSinglePicker -Title "Default role for '$($user.UserName)'" -Options $roles -DisplayProperty DisplayText
+        if (-not $role) { continue }
+        if ($role.Role -notin @('Admin','ISSO')) { throw 'Default admin role must be Admin or ISSO.' }
+
+        $existing = @($defaults | Where-Object UserName -eq $user.UserName)
+        if ($existing.Count -gt 1) { throw "Default user '$($user.UserName)' appears more than once; resolve those duplicates before editing." }
+        $path = if ($existing) { $existing[0].SourcePath }
+            elseif (Test-Path -LiteralPath $DefaultUsersPath -PathType Leaf) { $DefaultUsersPath }
+            else { Join-Path $DefaultUsersPath 'admins.csv' }
+        $rows = @($defaults | Where-Object { $_.SourcePath -eq $path -and $_.UserName -ne $user.UserName } | ForEach-Object {
+            [pscustomobject]@{ username=$_.UserName; groups=($_.Groups -join ';'); fullname=$_.Name }
+        })
+        $rows += [pscustomobject]@{ username=$user.UserName; groups=$role.Role; fullname=$user.FullName }
+        $directory = Split-Path -Parent $path
+        if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop | Out-Null }
+        $rows | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+        Write-Host "[+] Saved default $($role.Role): $($user.UserName) -> $path" -ForegroundColor Green
+        $defaults = @(Get-MobileDefaultUsers $DefaultUsersPath)
+    }
+}
+
 function New-MobileDeployment {
 <#
 .SYNOPSIS
@@ -1583,56 +1666,10 @@ Build and save a definition using the interactive selectors.
         if ([string]::IsNullOrWhiteSpace($rawUser)) { break
         }
 
-        $resolvedUsername = $rawUser
-        $resolvedFullName = ''
-        $isDomainUser = $false
-
-        $userMatches = @(Find-ADUserMatch -SearchTerm $rawUser)
-
-        # 1. Exact match
-        $exactUser = $userMatches | Where-Object { $_.UserName -ieq $rawUser }
-        if ($exactUser) {
-            $resolvedUsername = $exactUser.UserName
-            $resolvedFullName = $exactUser.FullName
-            $isDomainUser = $true
-            Write-Host "Found AD User: $resolvedFullName ($resolvedUsername)" -ForegroundColor Green
-        }
-        # 2. Ambiguous matches -> Terminal single-select picker
-        elseif ($userMatches.Count -gt 1) {
-            $pickedUser = Show-TerminalSinglePicker `
-                -Title "Multiple User Matches for '$rawUser'" `
-                -Options $userMatches `
-                -DisplayProperty "DisplayText"
-
-            if ($pickedUser) {
-                $resolvedUsername = $pickedUser.UserName
-                $resolvedFullName = $pickedUser.FullName
-                $isDomainUser = $true
-            }
-        }
-        # 3. Single partial match
-        elseif ($userMatches.Count -eq 1) {
-            $confirmCandidate = Read-Host -Prompt "Did you mean '$($userMatches[0].FullName)' ($($userMatches[0].UserName))? (y/n)"
-            if ($confirmCandidate -match '^(y|yes)$') {
-                $resolvedUsername = $userMatches[0].UserName
-                $resolvedFullName = $userMatches[0].FullName
-                $isDomainUser = $true
-            }
-        }
-
-        # 4. Non-domain fallback
-        if (-not $isDomainUser) {
-            Write-Warning "User '$rawUser' was not found in Active Directory."
-            $confirmNonDomain = Read-Host -Prompt "Add '$rawUser' as a non-domain user? (y/n)"
-            if ($confirmNonDomain -notmatch '^(y|yes)$') {
-                Write-Host "Skipping '$rawUser'." -ForegroundColor Yellow
-                continue
-            }
-            $manualFull = Read-Host -Prompt "Enter Full Name for '$rawUser' (leave blank if none)"
-            $resolvedFullName = if (-not [string]::IsNullOrWhiteSpace($manualFull)) { $manualFull.Trim()
-            } else { ''
-            }
-        }
+        $user = Resolve-MobileUserInput $rawUser
+        if (-not $user) { continue }
+        $resolvedUsername = $user.UserName
+        $resolvedFullName = $user.FullName
 
         # Terminal Multi-Select Checklist for Groups
         $pickedGroups = Show-TerminalMultiPicker `
@@ -3321,7 +3358,14 @@ function Get-WindowsInformationBlock {
     $parts.Add(({
                 # OS Build to Friendly Name Mapping
                 $osInfo = Get-ItemProperty 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion'
-                $kernelString = "$($osInfo.LCUVer)"
+                $keys = @(
+                    "CurrentMajorVersionNumber"
+                    "CurrentMinorVersionNumber"
+                    "CurrentBuild"
+                    "UBR"
+                    )
+                
+                $kernelString = ($keys | % { "$($osInfo.$_)"}) -join '.'
 
                 function Get-WinVersion {
                     param([int]$buildNumber)
