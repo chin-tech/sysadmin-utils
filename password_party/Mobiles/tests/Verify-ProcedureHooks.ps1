@@ -144,7 +144,7 @@ record_failure 'fixture failure'
                     BaseName = 'fixture'; LinuxName = $currentUser
                     LinuxAccountType = [LinuxAccountType]::General; GroupType = [GroupType]::Local
                 }
-                $text = Get-LinuxDeployScript -AllUsers @($user) -Hooks $linuxHooks -MobileName fixture -RunId fixture-run -Disjoin -b64kt 'YWJj'
+                $text = Get-LinuxDeployScript -AllUsers @($user) -Hooks $linuxHooks -MobileName fixture -RunId fixture-run -Disjoin -b64kt 'YWJj' -DomainPrincipal 'deployer@EXAMPLE.TEST'
                 [IO.File]::WriteAllText($path, $text)
                 $json = & bash $path
                 $linux = ConvertFrom-LinuxCsv ($json -join "`n")

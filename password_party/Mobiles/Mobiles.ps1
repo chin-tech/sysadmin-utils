@@ -23,7 +23,7 @@ Commands and their options:
                                 -SmbHost selects one Windows storage host from the mobile.
                                 A blank/omitted SmbHost skips all SMB preparation.
                                 -LinuxDisjoinKeytab accepts BASE64 CONTENT, not a filename.
-                                -DomainPrincipal and -DomainKeyVersion supply keytab inputs.
+                                -DomainPrincipal optionally overrides the current domain user.
   -UnRegisterDeployment Name    Cleanup; -Archive archives home data before removal.
   -GPO Name -Add                Grant users read/apply access to the configured GPO.
   -GPO Name -Remove             Remove this mobile's users from GPO access.
@@ -172,7 +172,6 @@ dynamicparam {
             Disjoin = [switch]
             LinuxDisjoinKeytab = [string]
             DomainPrincipal = [string]
-            DomainKeyVersion = [int]
         } }
         'UnRegisterDeployment' { [ordered]@{ Archive = [switch] } }
         'Scan' { [ordered]@{ Rescan = [switch]; Force = [switch] } }
@@ -230,7 +229,7 @@ end {
             Invoke-MobileScan -MobileName $Name @commandOptions
         }
         'RegisterDeployment' {
-            foreach ($option in @('SmbHost', 'Disjoin', 'LinuxDisjoinKeytab', 'DomainPrincipal', 'DomainKeyVersion')) {
+            foreach ($option in @('SmbHost', 'Disjoin', 'LinuxDisjoinKeytab', 'DomainPrincipal')) {
                 if ($PSBoundParameters.ContainsKey($option)) { $commandOptions[$option] = $PSBoundParameters[$option] }
             }
             Register-MobileDeployment -MobileName $Name @commandOptions

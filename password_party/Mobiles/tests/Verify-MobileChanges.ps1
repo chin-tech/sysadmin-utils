@@ -179,7 +179,7 @@ legacy,,Legacy User
 
         function New-LinuxTask-CreateDirectory { '# create directory' }
         function New-LinuxTask-AddUsers { param($Users, $HomeBase) '# account creation marker' }
-        $linux = Get-LinuxDeployScript -AllUsers $data.AllUsers -Disjoin -b64kt 'YWJj' -SkipLuks
+        $linux = Get-LinuxDeployScript -AllUsers $data.AllUsers -Disjoin -b64kt 'YWJj' -DomainPrincipal 'deployer@EXAMPLE.TEST' -SkipLuks
         Assert (-not $linux.Contains('mobile-logrotate')) 'Check-out still installs the retired Linux log service'
         Assert ($linux.IndexOf('# account creation marker') -lt $linux.IndexOf('# Verify the account')) 'Linux verification precedes account creation'
         Assert ($linux.IndexOf('# Verify the account') -lt $linux.IndexOf('# Task: Domain Departure')) 'Linux departure precedes verification'
@@ -188,7 +188,7 @@ legacy,,Legacy User
         if (Get-Command bash -ErrorAction SilentlyContinue) {
             & bash -n $linuxPath
             Assert ($LASTEXITCODE -eq 0) 'Generated Linux script is invalid Bash'
-            $departure = New-LinuxTask-LeaveDomain 'YWJj'
+            $departure = New-LinuxTask-LeaveDomain 'YWJj' 'deployer@EXAMPLE.TEST'
             $guard = @'
 declare -a failures=('provisioning failed')
 record_action() { printf '%s\n' "$3"; }
@@ -201,7 +201,7 @@ dzdo() { exit 11; }
             Assert ($LASTEXITCODE -eq 0 -and $output -eq 'Skipped') 'Linux failure did not block domain departure'
         }
         $script:Config.DeploymentTasks.Linux.Provisioning = @()
-        $linux = Get-LinuxDeployScript -AllUsers $data.AllUsers -Disjoin -b64kt 'YWJj'
+        $linux = Get-LinuxDeployScript -AllUsers $data.AllUsers -Disjoin -b64kt 'YWJj' -DomainPrincipal 'deployer@EXAMPLE.TEST'
         Assert (-not $linux.Contains('# account creation marker') -and $linux.Contains('# Verify the account') -and $linux.Contains('# Task: Domain Departure')) 'Empty Linux plan bypassed verification or included disabled provisioning'
         'PASS: configuration, definition round trips, Windows readiness gates, and Linux departure ordering/gate.'
     } $fixture $root

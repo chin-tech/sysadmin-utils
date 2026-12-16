@@ -866,113 +866,172 @@ function Get-UserCreds {
 }
 
 function Get-MobileDomainController {
-    [System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain().FindDomainController().Name
+    [System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain().FindDomainController(
+        [System.DirectoryServices.ActiveDirectory.LocatorOptions]::WriteableRequired).Name
 }
 
-function Resolve-LinuxDisjoinKeytab(
-    [string]$Keytab,
-    [string]$Principal,
-    [int]$Kvno = 0
-) {
-    if (-not [string]::IsNullOrWhiteSpace($Keytab)) {
-        if ($Keytab -notmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Invalid base64 keytab.' }
-        return $Keytab
-    }
-    if ([string]::IsNullOrWhiteSpace($Principal)) {
-        $Principal = Read-Host -Prompt 'Domain departure principal (user@KERBEROS.REALM)'
-    }
-    if ($Principal -notmatch '^[A-Za-z0-9._/-]+@[A-Za-z0-9.-]+$') {
-        throw 'Supply a Kerberos principal in user@REALM form, using its actual account/realm casing.'
-    }
-    if ($Kvno -eq 0) {
-        $versionInput = Read-Host -Prompt 'Current key version number (msDS-KeyVersionNumber) for this account'
-        if (-not [int]::TryParse($versionInput, [ref]$Kvno)) { throw 'Key version number must be a positive integer.' }
-    }
-    if ($Kvno -lt 1) { throw 'Key version number must be a positive integer.' }
-    $DomainController = Get-MobileDomainController
-
-    $secretPass = Read-Host -AsSecureString -Prompt "Domain password for $Principal"
+function Get-MobileKeytabAccount([string]$DomainController, [string]$Principal) {
+    # LDAP only: no ActiveDirectory module, and no change to the account/password.
+    $domain = [System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain().Name
+    $root = [System.DirectoryServices.DirectoryEntry]::new("LDAP://$DomainController/RootDSE")
+    $entry = $null; $searcher = $null; $searchRoot = $null; $found = $null; $identity = $null
     try {
-        if (-not $secretPass -or $secretPass.Length -eq 0) { throw 'Domain password cannot be empty.' }
-        $generated = New-RemoteKeytabBase64 -DomainController $DomainController `
-            -Principal $Principal -Kvno $Kvno -SecurePassword $secretPass
-        if ($generated -notmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Keytab generation did not return valid base64.' }
-        return $generated
+        if ($Principal) {
+            $searchRoot = [System.DirectoryServices.DirectoryEntry]::new("LDAP://$DomainController/$($root.Properties['defaultNamingContext'][0])")
+            $searcher = [System.DirectoryServices.DirectorySearcher]::new($searchRoot)
+            # Principal validation in the resolver excludes LDAP filter metacharacters.
+            $name, $realm = $Principal -split '@', 2
+            $accountFilter = if ($realm -ieq $domain) { "(|(userPrincipalName=$Principal)(sAMAccountName=$name))" }
+                else { "(userPrincipalName=$Principal)" }
+            $searcher.Filter = "(&(objectCategory=person)(objectClass=user)$accountFilter)"
+            $found = $searcher.FindAll()
+            if ($found.Count -ne 1) { throw "Expected one domain account for '$Principal' on $DomainController; found $($found.Count)." }
+            $entry = $found[0].GetDirectoryEntry()
+        } else {
+            $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+            $sid = $identity.User
+            $bytes = [byte[]]::new($sid.BinaryLength)
+            $sid.GetBinaryForm($bytes, 0)
+            # ADSI SID binding requires hex bytes, without LDAP-filter backslashes.
+            $sidHex = [BitConverter]::ToString($bytes).Replace('-', '')
+            $entry = [System.DirectoryServices.DirectoryEntry]::new("LDAP://$DomainController/<SID=$sidHex>")
+        }
+        $name = [string]$entry.Properties['sAMAccountName'][0]
+        $classes = @($entry.Properties['objectClass'])
+        if (-not $name -or $name.EndsWith('$') -or 'user' -notin $classes -or 'computer' -in $classes) {
+            throw 'Keytab generation requires one domain user account, not a computer or service principal.'
+        }
+        $version = [uint32]0
+        if (-not [uint32]::TryParse([string]$entry.Properties['msDS-KeyVersionNumber'][0], [ref]$version) -or $version -eq 0) {
+            throw 'AD did not return a current key version for the domain user.'
+        }
+        # Use the actual AD domain as the Kerberos realm, including accounts with alternate UPN suffixes.
+        [pscustomobject]@{ Principal="$name@$($domain.ToUpperInvariant())"; Kvno=$version }
     } finally {
-        if ($secretPass) { $secretPass.Dispose() }
-        $secretPass = $null
+        if ($entry) { $entry.Dispose() }
+        if ($identity) { $identity.Dispose() }
+        if ($null -ne $found) { $found.Dispose() }
+        if ($searcher) { $searcher.Dispose() }
+        if ($searchRoot) { $searchRoot.Dispose() }
+        $root.Dispose()
     }
 }
 
-function New-RemoteKeytabBase64 {
+function Resolve-LinuxDisjoinKeytab([string]$Keytab, [string]$Principal) {
+    if ($Principal -and $Principal -notmatch '^[A-Za-z0-9._/-]+@[A-Za-z0-9.-]+$') {
+        throw 'Supply a Kerberos principal in user@REALM form.'
+    }
+    if ($Keytab -and $Keytab -notmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Invalid base64 keytab.' }
+    # A prepared keytab with an explicit principal needs no AD discovery or password.
+    if ($Keytab -and $Principal) { return [pscustomobject]@{ Keytab=$Keytab; Principal=$Principal } }
+    $domainController = Get-MobileDomainController
+    $account = Get-MobileKeytabAccount -DomainController $domainController -Principal $Principal
+    $Principal = $account.Principal
+    if ($Principal -notmatch '^[A-Za-z0-9._/-]+@[A-Za-z0-9.-]+$') { throw 'AD returned an unsupported Kerberos principal.' }
+    if (-not $Keytab) {
+        $secretPass = Read-Host -AsSecureString -Prompt "Domain password for $Principal"
+        try {
+            if (-not $secretPass -or $secretPass.Length -eq 0) { throw 'Domain password cannot be empty.' }
+            $Keytab = New-KeytabBase64 -DomainController $domainController `
+                -Principal $Principal -SecurePassword $secretPass
+            if ($Keytab -notmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Keytab generation did not return valid base64.' }
+        } finally {
+            if ($secretPass) { $secretPass.Dispose() }
+            $secretPass = $null
+        }
+    }
+    [pscustomobject]@{ Keytab=$Keytab; Principal=$Principal }
+}
+
+function New-KeytabBase64 {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$DomainController,
         [Parameter(Mandatory)][System.Security.SecureString]$SecurePassword,
-        [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9._/-]+@[A-Za-z0-9.-]+$')][string]$Principal,
-        [Parameter(Mandatory)][ValidateRange(1, 2147483647)][int]$Kvno,
+        [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$')][string]$Principal,
         [ValidateSet('AES256-SHA1', 'AES128-SHA1')][string]$Crypto = 'AES256-SHA1'
     )
-
-    # Pass SecureString via WinRM; plaintext conversion happens only inside the remote process wrapper.
-    $b64Result = Invoke-Command -ComputerName $DomainController -ErrorAction Stop -ArgumentList $SecurePassword, $Principal, $Kvno, $Crypto -ScriptBlock {
-        param($SecPass,$Princ, $KeyVer,$EncType)
-
-        $tempKeytab = [System.IO.Path]::GetTempFileName()
-        $bstr = [IntPtr]::Zero
-        $p = $null
-
-        try {
-            $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecPass)
-            $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
-
-            $psi = [System.Diagnostics.ProcessStartInfo]::new()
-            $psi.FileName = 'ktpass.exe'
-            # /pass * requests a prompt. Redirected-input behavior needs live ktpass validation.
-            # No /mapuser or /mapop: do not remap the account; reject reset prompts.
-            $psi.Arguments = "/princ $Princ /pass * /kvno $KeyVer /crypto $EncType /ptype KRB5_NT_PRINCIPAL /answer - /out `"$tempKeytab`""
-            $psi.UseShellExecute =$false
-            $psi.RedirectStandardInput =$true
-            $psi.RedirectStandardOutput =$true
-            $psi.RedirectStandardError =$true
-            $psi.CreateNoWindow =$true
-
-            $p = [System.Diagnostics.Process]::Start($psi)
-            $stdout = $p.StandardOutput.ReadToEndAsync()
-            $stderr = $p.StandardError.ReadToEndAsync()
-            $p.StandardInput.WriteLine($plain)
-            $p.StandardInput.Close()
-            $plain = $null
-            if (-not $p.WaitForExit(30000)) {
-                $p.Kill()
-                throw 'ktpass timed out; check whether the installed version accepts redirected password input.'
-            }
-            # Do not include native output in errors: it may contain sensitive data.
-            if ($p.ExitCode -ne 0 -or (Get-Item -LiteralPath $tempKeytab -ErrorAction Stop).Length -eq 0) {
-                throw "ktpass did not generate a keytab (exit code $($p.ExitCode))."
-            }
-
-            $bytes = [System.IO.File]::ReadAllBytes($tempKeytab)
-            return [System.Convert]::ToBase64String($bytes)
-        } finally {
-            if (Test-Path $tempKeytab) {
-                [System.IO.File]::WriteAllBytes($tempKeytab, [byte[]]::new(0))
-                Remove-Item -Path $tempKeytab -Force -ErrorAction SilentlyContinue
-            }
-            if ($bstr -ne [System.IntPtr]::Zero) {
-                [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-            }
-            $plain = $null
-            if ($p) { $p.Dispose() }
-        }
+    # Read-only: derive locally; never reset the account or start a native process.
+    if ($SecurePassword.Length -eq 0) { throw 'Domain password cannot be empty.' }
+    if (-not ('MobileKerberos.Keytab' -as [type])) {
+        Add-Type -Path (Join-Path $PSScriptRoot 'Support/KerberosKeytab.cs'),
+            (Join-Path $PSScriptRoot 'Support/KerberosKdc.cs') -ErrorAction Stop
     }
+    $account = Get-MobileKeytabAccount -DomainController $DomainController -Principal $Principal
+    $enctype = if ($Crypto -eq 'AES256-SHA1') { 18 } else { 17 }
+    $keyInfo = Get-MobileKerberosKeyInfo -DomainController $DomainController -Principal $account.Principal -Enctype $enctype
+    [MobileKerberos.Keytab]::CreateBase64($SecurePassword, $account.Principal, $account.Kvno,
+        $enctype, $keyInfo.Salt, $keyInfo.Iterations)
+}
 
-    return $b64Result
+function Get-MobileKerberosKeyInfo([string]$DomainController, [string]$Principal, [int]$Enctype) {
+    # The AS-REQ contains account/realm/enctype only: no password, key or encrypted timestamp.
+    [MobileKerberos.Kdc]::Query($DomainController, $Principal, $Enctype)
 }
 
 #endregion
 
 #region Group Policy
+
+function Get-MobileGpoPermissionContext([string]$GpoID) {
+    $id = ([guid]$GpoID).ToString('B').ToUpperInvariant()
+    $server = Get-MobileDomainController
+    $root = [System.DirectoryServices.DirectoryEntry]::new("LDAP://$server/RootDSE")
+    $entry = $null
+    try {
+        $namingContext = [string]$root.Properties['defaultNamingContext'][0]
+        $entry = [System.DirectoryServices.DirectoryEntry]::new("LDAP://$server/CN=$id,CN=Policies,CN=System,$namingContext")
+        # Request/write only the DACL. Do not require owner/SACL privileges.
+        $entry.Options.SecurityMasks = [System.DirectoryServices.SecurityMasks]::Dacl
+        $entry.RefreshCache(@('nTSecurityDescriptor')) # Force a real bind; Path alone proves nothing.
+        [pscustomobject]@{
+            Entry=$entry; Id=$id; Server=$server
+            Domain=[System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain().Name
+        }
+    } catch {
+        if ($entry) { $entry.Dispose() }
+        throw
+    } finally { $root.Dispose() }
+}
+
+function Resolve-MobileGpoUserSid([string]$Domain, [string]$UserName) {
+    ([System.Security.Principal.NTAccount]::new($Domain, $UserName)).Translate([System.Security.Principal.SecurityIdentifier])
+}
+
+function New-MobileGpoAccessRule($Sid, [switch]$Apply) {
+    if ($Apply) {
+        [System.DirectoryServices.ActiveDirectoryAccessRule]::new($Sid,
+            [System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight,
+            [System.Security.AccessControl.AccessControlType]::Allow,
+            [guid]'edacfc86-b327-11d2-9701-00c04fd91ab0')
+    } else {
+        [System.DirectoryServices.ActiveDirectoryAccessRule]::new($Sid,
+            [System.DirectoryServices.ActiveDirectoryRights]::GenericRead,
+            [System.Security.AccessControl.AccessControlType]::Allow)
+    }
+}
+
+function Get-MobileGpoUserPermission([array]$Rules, [string]$Sid) {
+    $readMask = [int][System.DirectoryServices.ActiveDirectoryRights]::GenericRead
+    $applyMask = [int][System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight
+    $read = 0; $denyRead = 0; $apply = $false; $denyApply = $false
+    foreach ($rule in $Rules) {
+        if ($rule.IdentityReference.Value -ne $Sid -or
+            ([int]$rule.PropagationFlags -band 2)) { continue } # InheritOnly does not apply to the GPO itself.
+        $rights = [int]$rule.ActiveDirectoryRights
+        $isRead = if ($rule.ObjectType -eq [guid]::Empty) { $rights -band $readMask } else { 0 }
+        $isApply = ($rights -band $applyMask) -ne 0 -and $rule.ObjectType -in @(
+            [guid]::Empty, [guid]'edacfc86-b327-11d2-9701-00c04fd91ab0')
+        if ($rule.AccessControlType -eq 'Allow') { $read = $read -bor $isRead; $apply = $apply -or $isApply }
+        else { $denyRead = $denyRead -bor $isRead; $denyApply = $denyApply -or $isApply }
+    }
+    [pscustomobject]@{
+        Read=(($read -band $readMask) -eq $readMask -and $denyRead -eq 0)
+        Apply=($apply -and -not $denyApply)
+        HasAllow=($read -ne 0 -or $apply)
+        Denied=($denyRead -ne 0 -or $denyApply)
+    }
+}
 
 function Set-MobileGpoPermission {
 <#
@@ -983,7 +1042,11 @@ Changes AD permissions, not GPO script content. -Add uses expanded user base nam
 -Remove uses users explicitly listed in the mobile. -Remove -Force is broader: it
 removes non-protected read/apply entries regardless of mobile membership, retaining
 the implementation's protected administrative/system entries. It does not republish
-policy files or force endpoint Group Policy refresh.
+policy files or force endpoint Group Policy refresh. Uses System.DirectoryServices
+without AD/GroupPolicy modules. Shows each SID and the saved Read/Apply permissions;
+unresolved users, failed writes, and failed verification terminate the operation.
+Verification checks direct SID rules, including inherited/deny ACEs, not group-token
+effective access, GPO links, WMI filters or SYSVOL permissions.
 .PARAMETER MobileName
 Definition supplying the target users.
 .PARAMETER GpoID
@@ -1019,167 +1082,77 @@ Remove this definition's user access without the broader Force operation.
         [switch]$Force
     )
 
-    # Standardize GPO GUID format
-    $cleanGuid = if ($GpoID -match '^\{[0-9a-fA-F-]+\}$') { $GpoID } else { "{$GpoID}" }
+    $context = Get-MobileGpoPermissionContext $GpoID
+    $gpoEntry = $context.Entry
+    try {
+        $secDesc = $gpoEntry.ObjectSecurity
+        $applyGpoGuid = [guid]'edacfc86-b327-11d2-9701-00c04fd91ab0'
+        $readRightsMask = [int][System.DirectoryServices.ActiveDirectoryRights]::GenericRead
+        $applyRightsMask = [int][System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight
 
-    # Bind to GPO container in AD
-    $rootDSE       = [ADSI]"LDAP://RootDSE"
-    $namingContext = $rootDSE.defaultNamingContext
-    $gpoPath       = "LDAP://CN=$cleanGuid,CN=Policies,CN=System,$namingContext"
-    $currentDomain = ([System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain()).Name
+        $rules = @($secDesc.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
+        if ($Force) {
+            # Force also verifies every affected SID, including users outside this mobile.
+            $targets = @($rules | Where-Object {
+                $_.AccessControlType -eq 'Allow' -and
+                $_.IdentityReference.Value -notmatch '^S-1-5-(18|19|20|32-544)$|-(512|516|519)$'
+            } | ForEach-Object { $_.IdentityReference } | Sort-Object Value -Unique | ForEach-Object {
+                [pscustomobject]@{ User=$_.Value; Sid=$_ }
+            })
+        } else {
+            $mobileData = Get-MobileData -MobileName $MobileName
+            $names = if ($Add) { $mobileData.AllUsers.BaseName } else { $mobileData.MobileUsers.UserName }
+            # Resolve every target before changing anything. Lookup failures must not look like success.
+            $targets = @(foreach ($name in ($names | Sort-Object -Unique)) {
+                if ([string]::IsNullOrWhiteSpace($name)) { throw 'GPO target username cannot be blank.' }
+                try { $sid = Resolve-MobileGpoUserSid -Domain $context.Domain -UserName $name }
+                catch { throw "Could not resolve domain user '$name': $($_.Exception.Message)" }
+                [pscustomobject]@{ User=$name; Sid=$sid }
+            })
+            if (-not $targets.Count) { throw 'The mobile contains no domain users to update.' }
+        }
 
-    $gpoEntry = [System.DirectoryServices.DirectoryEntry]::new($gpoPath)
-    if (-not $gpoEntry.Path) {
-        Write-Error "Could not bind to GPO ($cleanGuid) in Active Directory."
-        return
-    }
-
-    $secDesc      = $gpoEntry.ObjectSecurity
-    $applyGpoGuid = [Guid]"edacfc86-b327-11d2-9701-00c04fd91ab0"
-
-    # Common read flag in AD (AD maps GenericRead to ReadProperty (16) + ListContents (4))
-    $readRightsMask = [System.DirectoryServices.ActiveDirectoryRights]::ReadProperty -bor
-    [System.DirectoryServices.ActiveDirectoryRights]::GenericRead
-
-    # -------------------------------------------------------------
-    # FORCE REMOVE: Strip all non-admin Apply/Read ACEs
-    # -------------------------------------------------------------
-    if ($Force -and $Remove) {
-        $rules = $secDesc.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])
-        $removedCount = 0
-        $adminRids    = @(512, 516, 519) # Domain Admins, DCs, Enterprise Admins
-
-        foreach ($rule in $rules) {
-            $sid = $rule.IdentityReference.Value
-
-            # Skip well-known built-in/service identities (NT AUTHORITY, SYSTEM, etc.)
-            if ($sid -match '^S-1-5-(18|19|20|32-544)') { continue }
-
-            # Skip Domain Administrative groups
-            $isProtectedAdmin = $false
-            foreach ($rid in $adminRids) {
-                if ($sid -match "-$rid$") {
-                    $isProtectedAdmin = $true
-                    break
-                }
+        if ($Remove) {
+            foreach ($rule in $rules) {
+                if ($rule.AccessControlType -ne 'Allow') { continue }
+                $sid = $rule.IdentityReference.Value
+                if ($Force) {
+                    # Retain the existing protected administrative/system identities.
+                    if ($sid -match '^S-1-5-(18|19|20|32-544)$|-(512|516|519)$') { continue }
+                } elseif ($sid -notin @($targets.Sid.Value)) { continue }
+                $read = $rule.ObjectType -eq [guid]::Empty -and ([int]$rule.ActiveDirectoryRights -band $readRightsMask) -ne 0
+                $apply = ([int]$rule.ActiveDirectoryRights -band $applyRightsMask) -ne 0 -and
+                    $rule.ObjectType -in @([guid]::Empty, $applyGpoGuid)
+                if ($read -or $apply) { $secDesc.RemoveAccessRuleSpecific($rule) | Out-Null }
             }
-            if ($isProtectedAdmin) { continue }
-
-            # Check if ACE grants Read or Apply GPO
-            $isRead  = ($rule.ActiveDirectoryRights.value__ -band $readRightsMask.value__) -ne 0
-            $isApply = ($rule.ObjectType -eq $applyGpoGuid)
-
-            if ($isRead -or $isApply) {
-                $secDesc.RemoveAccessRuleSpecific($rule) | Out-Null
-                $removedCount++
+        } else {
+            foreach ($target in $targets) {
+                $secDesc.AddAccessRule((New-MobileGpoAccessRule -Sid $target.Sid))
+                $secDesc.AddAccessRule((New-MobileGpoAccessRule -Sid $target.Sid -Apply))
             }
         }
 
         $gpoEntry.ObjectSecurity = $secDesc
         $gpoEntry.CommitChanges()
-        Write-Host "[+] Force removed $removedCount GpoRead / Apply ACEs from GPO ($cleanGuid)" -ForegroundColor Yellow
-        return
-    }
-
-    # -------------------------------------------------------------
-    # STANDARD ADD / REMOVE
-    # -------------------------------------------------------------
-    $mobileData  = Get-MobileData -MobileName $MobileName
-    $targetUsers = if ($Add ) { $mobileData.AllUsers | Select-Object -ExpandProperty BaseName } else { $mobileData.MobileUsers | Select-Object -ExpandProperty UserName }
-    $targetUsers = @($targetUsers | Sort-Object -Unique)
-
-    foreach ($u in $targetUsers) {
-        try {
-            $account = [System.Security.Principal.NTAccount]::new($currentDomain, $u)
-            $sid     = $account.Translate([System.Security.Principal.SecurityIdentifier])
-        } catch {
-            Write-Warning "Could not resolve SID for user: $($u)"
-            continue
-        }
-
-        if ($Add) {
-            $ruleRead = [System.DirectoryServices.ActiveDirectoryAccessRule]::new(
-                $sid,
-                [System.DirectoryServices.ActiveDirectoryRights]::GenericRead,
-                [System.Security.AccessControl.AccessControlType]::Allow
-            )
-
-            $ruleApply = [System.DirectoryServices.ActiveDirectoryAccessRule]::new(
-                $sid,
-                [System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight,
-                [System.Security.AccessControl.AccessControlType]::Allow,
-                $applyGpoGuid
-            )
-
-            $secDesc.AddAccessRule($ruleRead)
-            $secDesc.AddAccessRule($ruleApply)
-        } else {
-            # Find and remove any ACE belonging to this SID that grants Read or Apply
-            $rules = $secDesc.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])
-            $matchingRules = @($rules | Where-Object {
-                    $_.IdentityReference.Value -eq $sid.Value -and
-                    $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
-                    (
-                        (($_.ActiveDirectoryRights.value__ -band $readRightsMask.value__) -ne 0) -or
-                        ($_.ObjectType -eq $applyGpoGuid)
-                    )
-                })
-
-            foreach ($rule in $matchingRules) {
-                # RemoveAccessRuleSpecific reliably handles exact ACE matching
-                $secDesc.RemoveAccessRuleSpecific($rule) | Out-Null
+        # Full refresh also invalidates .NET's managed ObjectSecurity cache.
+        # Stay on this writable DC to avoid replication-dependent verification.
+        $gpoEntry.RefreshCache()
+        $rules = @($gpoEntry.ObjectSecurity.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+        $results = @(foreach ($target in $targets) {
+            $state = Get-MobileGpoUserPermission -Rules $rules -Sid $target.Sid.Value
+            [pscustomobject]@{
+                User=$target.User; SID=$target.Sid.Value; Read=$state.Read; Apply=$state.Apply; Denied=$state.Denied
+                Success=if ($Add) { $state.Read -and $state.Apply } else { -not $state.HasAllow }
             }
-
-            Write-Verbose "Removed $($matchingRules.Count) ACE(s) for '$u'."
+        })
+        $results | Format-Table -AutoSize | Out-Host
+        $failed = @($results | Where-Object { -not $_.Success })
+        if ($failed.Count) {
+            throw "GPO permission verification failed on $($context.Server) for: $($failed.User -join ', '). Check the GPO ACL, including inherited/deny permissions."
         }
-    }
+        Write-Host "[+] GPO $($context.Id) permissions verified on $($context.Server) ($($PSCmdlet.ParameterSetName))." -ForegroundColor Green
+    } finally { $gpoEntry.Dispose() }
 
-    # Commit DACL updates
-    $gpoEntry.ObjectSecurity = $secDesc
-    $gpoEntry.CommitChanges()
-    $gpoEntry.RefreshCache(@('nTSecurityDescriptor'))
-
-    # -------------------------------------------------------------
-    # VERIFICATION
-    # -------------------------------------------------------------
-    $rules = $gpoEntry.ObjectSecurity.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])
-
-    $r = foreach ($name in $targetUsers) {
-        try {
-            $sid = ([System.Security.Principal.NTAccount]::new($currentDomain, $name)).Translate(
-                [System.Security.Principal.SecurityIdentifier]
-            )
-        } catch {
-            continue
-        }
-
-        $userRules = @($rules | Where-Object { $_.IdentityReference.Value -eq $sid.Value })
-
-        [PSCustomObject]@{
-            User  = $name
-            Read  = [bool]@($userRules | Where-Object {
-                    $_.AccessControlType -eq 'Allow' -and
-                    (($_.ActiveDirectoryRights.value__ -band $readRightsMask.value__) -ne 0)
-                }).Count
-            Apply = [bool]@($userRules | Where-Object {
-                    $_.AccessControlType -eq 'Allow' -and
-                    $_.ObjectType -eq $applyGpoGuid
-                }).Count
-        }
-    }
-
-    if ($Add) {
-        $failed = @($r | Where-Object { -not $_.Read -or -not $_.Apply })
-    } else {
-        $failed = @($r | Where-Object { $_.Read -or $_.Apply })
-    }
-
-    if ($failed.Count) {
-        Write-Warning "GPO permission operation incomplete or failed for $($failed.Count) user(s)."
-        $failed | Format-Table -AutoSize
-    } else {
-        Write-Host "[+] GPO permissions verified successfully for operation ($($PSCmdlet.ParameterSetName))." -ForegroundColor Green
-    }
 }
 
 #endregion
@@ -2918,29 +2891,33 @@ fi
 }
 
 function New-LinuxTask-LeaveDomain {
-    param([Parameter(Mandatory)][string]$b64Ktab)
+    param([Parameter(Mandatory)][string]$b64Ktab, [Parameter(Mandatory)][string]$Principal)
     if ($b64Ktab -notmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Invalid base64 keytab.' }
+    if ($Principal -notmatch '^[A-Za-z0-9._/-]+@[A-Za-z0-9.-]+$') { throw 'Invalid Kerberos principal.' }
 
     return @"
 # Task: Domain Departure (only after provisioning and local account verification)
 if (( `${#failures[@]} > 0 )); then
     record_action 'DomainDisjoin' '-' 'Skipped'
 else
-    keytab=`$(mktemp)
-    if [[ -z "`$keytab" ]]; then
-        record_failure 'Could not create temporary keytab'
-    elif ! printf '%s' '$b64Ktab' | base64 -d > "`$keytab"; then
+    work=`$(mktemp -d)
+    if [[ -z "`$work" ]]; then
+        record_failure 'Could not create temporary keytab directory'
+    elif ! printf '%s' '$b64Ktab' | base64 -d > "`$work/leave.keytab"; then
         record_failure 'Could not decode domain departure keytab'
-    elif ! dzdo kinit -k -t "`$keytab"; then
-        record_failure 'Could not authenticate domain departure'
-    elif ! command -v adleave >/dev/null 2>&1; then
-        record_failure 'Domain departure requires adleave'
-    elif dzdo adleave; then
+    elif dzdo bash -c '
+        kerberos=/usr/share/centrifydc/kerberos/bin
+        export KRB5CCNAME="FILE:`$1/ccache"
+        cleanup() { "`$kerberos/kdestroy" >/dev/null 2>&1; rm -f -- "`$work/ccache"; }
+        work=`$1
+        trap cleanup EXIT
+        "`$kerberos/kinit" -k -t "`$1/leave.keytab" "`$2" && adleave -I
+    ' mobiles-leave "`$work" '$Principal'; then
         record_action 'DomainDisjoin' 'Left' 'Success'
     else
-        record_failure 'Could not disjoin from domain'
+        record_failure 'Could not authenticate or disjoin from domain'
     fi
-    if [[ -n "`$keytab" ]]; then rm -f -- "`$keytab"; fi
+    if [[ -n "`$work" ]]; then rm -f -- "`$work/leave.keytab"; rmdir -- "`$work"; fi
     if (( `${#failures[@]} > 0 )); then record_action 'DomainDisjoin' '-' 'Failed'; fi
 fi
 "@
@@ -3057,6 +3034,7 @@ function Get-LinuxDeployScript {
 
         # [Parameter(ParameterSetName='disjoin', Mandatory=$true)]
         [string]$b64kt,
+        [string]$DomainPrincipal,
 
         [array]$Hooks = @(),
         [string]$MobileName,
@@ -3111,7 +3089,7 @@ fi
 "@)
             }
         }
-        $tasks.Add((New-LinuxTask-LeaveDomain -b64Ktab $b64kt))
+        $tasks.Add((New-LinuxTask-LeaveDomain -b64Ktab $b64kt -Principal $DomainPrincipal))
     }
 
     # Standardized CSV output
@@ -4605,8 +4583,8 @@ Creates/updates selected accounts, groups and tasks, runs check-out hooks and wr
 -Disjoin, hosts stay joined. Failed Windows hosts do not prevent Linux deployment;
 the overall run remains failed, and each host blocks its own departure after failures.
 SMB is optional and uses the existing boot task, not an extra service. Read SMB.md
-for reboot, static addressing and return-workflow limits; KEYTAB.md documents known
-limitations in the current Centrify keytab departure fragment.
+for reboot, static addressing and return-workflow limits; KEYTAB.md documents
+local keytab generation and Centrify authentication requirements.
 .PARAMETER MobileName
 Registered definition to deploy.
 .PARAMETER Disjoin
@@ -4616,9 +4594,8 @@ One Windows computer in the definition to mount from Linux. Blank/omitted skips 
 .PARAMETER LinuxDisjoinKeytab
 BASE64 CONTENT of a keytab, not its filename. Used only with Disjoin and Linux targets.
 .PARAMETER DomainPrincipal
-Principal for keytab generation; prompted if omitted when generation is needed.
-.PARAMETER DomainKeyVersion
-Current account key version for generation; prompted if not supplied.
+Optional user@REALM override for the departure credential. Defaults to the current domain user.
+Used explicitly by kinit, including when LinuxDisjoinKeytab is supplied.
 .PARAMETER defaultPin
 BitLocker PIN/password used for the selected protector; normally supplied through encryptionPin configuration.
 .EXAMPLE
@@ -4649,7 +4626,6 @@ Supply an existing keytab rather than generating one. Validate the Centrify work
         [switch]$Disjoin,
         [string]$LinuxDisjoinKeytab,
         [string]$DomainPrincipal,
-        [int]$DomainKeyVersion = 0,
         [string]$SmbHost
     )
 
@@ -4679,8 +4655,9 @@ Supply an existing keytab rather than generating one. Validate the Centrify work
             Write-MobileRunEvent -Run $run -Event 'SmbInventory' -Data @{ Source = $SmbHost; UserName = $smbCredential.UserName; Windows = $smbNetworks }
         }
         if ($Disjoin -and $mobileData.Linux.Count -gt 0) {
-            $LinuxDisjoinKeytab = Resolve-LinuxDisjoinKeytab -Keytab $LinuxDisjoinKeytab `
-                -Principal $DomainPrincipal -Kvno $DomainKeyVersion
+            $departure = Resolve-LinuxDisjoinKeytab -Keytab $LinuxDisjoinKeytab -Principal $DomainPrincipal
+            $LinuxDisjoinKeytab = $departure.Keytab
+            $DomainPrincipal = $departure.Principal
         }
         $mobileData.AllUsers  = Get-UserCreds -MobileName $MobileName -AllUsers $mobileData.AllUsers -mobileDumpPath $mobileDump
         $taskData = @()
@@ -4737,6 +4714,7 @@ Supply an existing keytab rather than generating one. Validate the Centrify work
             if ($disjoin) {
                 $linSplat['disjoin'] = $true
                 $linSplat['b64kt'] = $LinuxDisjoinKeytab
+                $linSplat['DomainPrincipal'] = $DomainPrincipal
             }
             $linuxDeploy = Get-LinuxDeployScript @linSplat
             $linRes = Invoke-Linux -Computers $mobileData.Linux -Script $linuxDeploy -KeyPath $sshKeyPath
