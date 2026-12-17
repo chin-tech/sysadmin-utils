@@ -22,6 +22,7 @@
         'Get-MobileData',
         'Get-MobileOverview',
         'Set-MobileGpoPermission',
+        'New-KeytabBase64',
         'Register-MobileDeployment',
         'UnRegister-Deployment',
         'Remove-MobileDeployment',

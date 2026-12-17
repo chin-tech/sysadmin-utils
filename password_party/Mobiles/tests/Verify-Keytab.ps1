@@ -147,6 +147,22 @@ $node=$ast.Find({ param($n) $n -is [System.Management.Automation.Language.Functi
 $module=New-Module -ScriptBlock ([scriptblock]::Create($node.Extent.Text))
 try {
     & $module {
+        function Get-MobileDomainController { $script:discoveries++; 'dc.example.test' }
+        function Read-Host {
+            param($Prompt,[switch]$AsSecureString)
+            if(-not $AsSecureString -or $Prompt -notlike '*pianist@EXAMPLE.COM*') { throw 'Password prompt was not secure or used the wrong user' }
+            $script:prompts++
+            $script:promptPassword=ConvertTo-SecureString ([char]::ConvertFromUtf32(0x1D11E)) -AsPlainText -Force
+            $script:promptPassword
+        }
+        function Assert-Disposed($Password) {
+            $disposed=$false
+            $copy=$null
+            try { $copy=$Password.Copy() } catch {
+                if($_.Exception.InnerException -is [ObjectDisposedException]) { $disposed=$true } else { throw }
+            } finally { if($copy) { $copy.Dispose() } }
+            if(-not $disposed) { throw 'Function-owned password was not disposed' }
+        }
         function Get-MobileKeytabAccount($DomainController,$Principal) {
             if($script:lookupFails) { throw 'Expected one domain user' }
             [pscustomobject]@{ Principal='pianist@EXAMPLE.COM'; Kvno=513 }
@@ -161,15 +177,25 @@ try {
         try {
             $result=@(New-KeytabBase64 -DomainController dc.example.test -Principal pianist@EXAMPLE.COM -SecurePassword $secret)
             if($result.Count -ne 1 -or -not ($result[0] -is [string])) { throw 'Generator emitted more than the base64 keytab' }
+            if($secret.Length -eq 0) { throw 'Generator disposed the caller password' }
+            $defaultResult=@(New-KeytabBase64)
+            if($script:discoveries -ne 1 -or $script:prompts -ne 1 -or $defaultResult.Count -ne 1) { throw 'Standalone discovery/prompt did not return only a keytab' }
+            Assert-Disposed $script:promptPassword
             $script:lookupFails=$true; $failed=$false
             try { New-KeytabBase64 -DomainController dc.example.test -Principal pianist@EXAMPLE.COM -SecurePassword $secret } catch { $failed=$true }
             if(-not $failed) { throw 'Account lookup failure was swallowed' }
             $script:lookupFails=$false; $script:kdcFails=$true; $failed=$false
             try { New-KeytabBase64 -DomainController dc.example.test -Principal pianist@EXAMPLE.COM -SecurePassword $secret } catch { $failed=$true }
             if(-not $failed) { throw 'KDC metadata failure was swallowed' }
+            $failed=$false
+            try { New-KeytabBase64 } catch { $failed=$true }
+            if(-not $failed) { throw 'Standalone KDC failure was swallowed' }
+            Assert-Disposed $script:promptPassword
+            if($secret.Length -eq 0) { throw 'Failure disposed the caller password' }
             $script:kdcFails=$false
             $result[0]
+            $defaultResult[0]
         } finally { $secret.Dispose() }
     } | ForEach-Object { Assert ((Read-Keytab $_).Key -eq '4b6d9839f84406df1f09cc166db4b83c571848b784a3d6bdc346589a3e393f9e') 'Generator ignored the discovered metadata' }
 } finally { Remove-Module $module }
-'PASS: RFC AES128/AES256/Unicode vectors, keytab fields and KVNO, KDC salt/iterations, malformed and TCP replies, and local generator failure propagation.'
+'PASS: RFC AES128/AES256/Unicode vectors, keytab fields and KVNO, KDC salt/iterations, malformed and TCP replies, standalone discovery/prompt/secret ownership, and local generator failure propagation.'

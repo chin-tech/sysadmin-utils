@@ -877,7 +877,7 @@ function Get-MobileKeytabAccount([string]$DomainController, [string]$Principal) 
     $entry = $null; $searcher = $null; $searchRoot = $null; $found = $null; $identity = $null
     try {
         if ($Principal) {
-            $searchRoot = [System.DirectoryServices.DirectoryEntry]::new("LDAP://$DomainController/$($root.Properties['defaultNamingContext'][0])")
+            $searchRoot = [System.DirectoryServices.DirectoryEntry]::new("LDAP://$DomainController/$($root.psbase.Properties['defaultNamingContext'][0])")
             $searcher = [System.DirectoryServices.DirectorySearcher]::new($searchRoot)
             # Principal validation in the resolver excludes LDAP filter metacharacters.
             $name, $realm = $Principal -split '@', 2
@@ -896,24 +896,24 @@ function Get-MobileKeytabAccount([string]$DomainController, [string]$Principal) 
             $sidHex = [BitConverter]::ToString($bytes).Replace('-', '')
             $entry = [System.DirectoryServices.DirectoryEntry]::new("LDAP://$DomainController/<SID=$sidHex>")
         }
-        $name = [string]$entry.Properties['sAMAccountName'][0]
-        $classes = @($entry.Properties['objectClass'])
+        $name = [string]$entry.psbase.Properties['sAMAccountName'][0]
+        $classes = @($entry.psbase.Properties['objectClass'])
         if (-not $name -or $name.EndsWith('$') -or 'user' -notin $classes -or 'computer' -in $classes) {
             throw 'Keytab generation requires one domain user account, not a computer or service principal.'
         }
         $version = [uint32]0
-        if (-not [uint32]::TryParse([string]$entry.Properties['msDS-KeyVersionNumber'][0], [ref]$version) -or $version -eq 0) {
+        if (-not [uint32]::TryParse([string]$entry.psbase.Properties['msDS-KeyVersionNumber'][0], [ref]$version) -or $version -eq 0) {
             throw 'AD did not return a current key version for the domain user.'
         }
         # Use the actual AD domain as the Kerberos realm, including accounts with alternate UPN suffixes.
         [pscustomobject]@{ Principal="$name@$($domain.ToUpperInvariant())"; Kvno=$version }
     } finally {
-        if ($entry) { $entry.Dispose() }
+        if ($entry) { $entry.psbase.Dispose() }
         if ($identity) { $identity.Dispose() }
         if ($null -ne $found) { $found.Dispose() }
         if ($searcher) { $searcher.Dispose() }
-        if ($searchRoot) { $searchRoot.Dispose() }
-        $root.Dispose()
+        if ($searchRoot) { $searchRoot.psbase.Dispose() }
+        $root.psbase.Dispose()
     }
 }
 
@@ -944,24 +944,62 @@ function Resolve-LinuxDisjoinKeytab([string]$Keytab, [string]$Principal) {
 }
 
 function New-KeytabBase64 {
+<#
+.SYNOPSIS
+Generate a domain-user keytab without deploying or leaving the domain.
+.DESCRIPTION
+Reads account identity and KVNO from AD, obtains AES salt/iterations from the KDC,
+and returns only base64 keytab content. No account password is changed. LDAP and
+TCP 88 access to the DC are required; ktpass, WinRM and AD/GPO modules are not used.
+Capture the result in a variable: it is a credential and must not be logged.
+Generation does not verify the password. Test the resulting file with Centrify kinit
+and the same principal before relying on it. See KEYTAB.md for the authentication-only
+workflow, isolated ticket cache, and cleanup. No mobile definition/setup is required.
+.PARAMETER DomainController
+Optional DC hostname. Discovered in the current domain when omitted.
+.PARAMETER SecurePassword
+Password for the selected account. Prompted securely when omitted. Caller-owned
+SecureStrings remain valid; only a password collected by this function is disposed.
+.PARAMETER Principal
+Optional user@REALM. Defaults to the current domain user; AD supplies the canonical
+sAMAccountName@DNS-DOMAIN principal. Verbose output shows the selected identity/DC/KVNO.
+.PARAMETER Crypto
+AES256-SHA1 by default; AES128-SHA1 is also supported if advertised by the KDC.
+.EXAMPLE
+$keytab = New-KeytabBase64 -Verbose
+Discover the current account/DC, prompt for its password and capture the credential.
+.EXAMPLE
+$keytab = New-KeytabBase64 -Principal 'deployer@EXAMPLE.COM'
+Generate for another domain user without deploying a mobile.
+.EXAMPLE
+[IO.File]::WriteAllBytes((Join-Path $env:LOCALAPPDATA 'leave-test.keytab'), [Convert]::FromBase64String($keytab))
+Write captured content to a protected user-profile location for an authentication-only test.
+#>
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)][string]$DomainController,
-        [Parameter(Mandatory)][System.Security.SecureString]$SecurePassword,
-        [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$')][string]$Principal,
+        [string]$DomainController,
+        [System.Security.SecureString]$SecurePassword,
+        [ValidatePattern('^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$')][string]$Principal,
         [ValidateSet('AES256-SHA1', 'AES128-SHA1')][string]$Crypto = 'AES256-SHA1'
     )
-    # Read-only: derive locally; never reset the account or start a native process.
-    if ($SecurePassword.Length -eq 0) { throw 'Domain password cannot be empty.' }
-    if (-not ('MobileKerberos.Keytab' -as [type])) {
-        Add-Type -Path (Join-Path $PSScriptRoot 'Support/KerberosKeytab.cs'),
-            (Join-Path $PSScriptRoot 'Support/KerberosKdc.cs') -ErrorAction Stop
-    }
+    if (-not $DomainController) { $DomainController = Get-MobileDomainController }
     $account = Get-MobileKeytabAccount -DomainController $DomainController -Principal $Principal
-    $enctype = if ($Crypto -eq 'AES256-SHA1') { 18 } else { 17 }
-    $keyInfo = Get-MobileKerberosKeyInfo -DomainController $DomainController -Principal $account.Principal -Enctype $enctype
-    [MobileKerberos.Keytab]::CreateBase64($SecurePassword, $account.Principal, $account.Kvno,
-        $enctype, $keyInfo.Salt, $keyInfo.Iterations)
+    Write-Verbose "Keytab account: $($account.Principal); DC: $DomainController; KVNO: $($account.Kvno); Crypto: $Crypto"
+    $ownsPassword = $null -eq $SecurePassword
+    try {
+        if ($ownsPassword) { $SecurePassword = Read-Host -AsSecureString -Prompt "Domain password for $($account.Principal)" }
+        if (-not $SecurePassword -or $SecurePassword.Length -eq 0) { throw 'Domain password cannot be empty.' }
+        if (-not ('MobileKerberos.Keytab' -as [type])) {
+            Add-Type -Path (Join-Path $PSScriptRoot 'Support/KerberosKeytab.cs'),
+                (Join-Path $PSScriptRoot 'Support/KerberosKdc.cs') -ErrorAction Stop
+        }
+        $enctype = if ($Crypto -eq 'AES256-SHA1') { 18 } else { 17 }
+        $keyInfo = Get-MobileKerberosKeyInfo -DomainController $DomainController -Principal $account.Principal -Enctype $enctype
+        [MobileKerberos.Keytab]::CreateBase64($SecurePassword, $account.Principal, $account.Kvno,
+            $enctype, $keyInfo.Salt, $keyInfo.Iterations)
+    } finally {
+        if ($ownsPassword -and $SecurePassword) { $SecurePassword.Dispose() }
+    }
 }
 
 function Get-MobileKerberosKeyInfo([string]$DomainController, [string]$Principal, [int]$Enctype) {
@@ -979,19 +1017,19 @@ function Get-MobileGpoPermissionContext([string]$GpoID) {
     $root = [System.DirectoryServices.DirectoryEntry]::new("LDAP://$server/RootDSE")
     $entry = $null
     try {
-        $namingContext = [string]$root.Properties['defaultNamingContext'][0]
+        $namingContext = [string]$root.psbase.Properties['defaultNamingContext'][0]
         $entry = [System.DirectoryServices.DirectoryEntry]::new("LDAP://$server/CN=$id,CN=Policies,CN=System,$namingContext")
         # Request/write only the DACL. Do not require owner/SACL privileges.
-        $entry.Options.SecurityMasks = [System.DirectoryServices.SecurityMasks]::Dacl
-        $entry.RefreshCache(@('nTSecurityDescriptor')) # Force a real bind; Path alone proves nothing.
+        $entry.psbase.Options.SecurityMasks = [System.DirectoryServices.SecurityMasks]::Dacl
+        $entry.psbase.RefreshCache(@('nTSecurityDescriptor')) # Force a real bind; Path alone proves nothing.
         [pscustomobject]@{
             Entry=$entry; Id=$id; Server=$server
             Domain=[System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain().Name
         }
     } catch {
-        if ($entry) { $entry.Dispose() }
+        if ($entry) { $entry.psbase.Dispose() }
         throw
-    } finally { $root.Dispose() }
+    } finally { $root.psbase.Dispose() }
 }
 
 function Resolve-MobileGpoUserSid([string]$Domain, [string]$UserName) {
@@ -1085,7 +1123,7 @@ Remove this definition's user access without the broader Force operation.
     $context = Get-MobileGpoPermissionContext $GpoID
     $gpoEntry = $context.Entry
     try {
-        $secDesc = $gpoEntry.ObjectSecurity
+        $secDesc = $gpoEntry.psbase.ObjectSecurity
         $applyGpoGuid = [guid]'edacfc86-b327-11d2-9701-00c04fd91ab0'
         $readRightsMask = [int][System.DirectoryServices.ActiveDirectoryRights]::GenericRead
         $applyRightsMask = [int][System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight
@@ -1132,12 +1170,12 @@ Remove this definition's user access without the broader Force operation.
             }
         }
 
-        $gpoEntry.ObjectSecurity = $secDesc
-        $gpoEntry.CommitChanges()
+        $gpoEntry.psbase.ObjectSecurity = $secDesc
+        $gpoEntry.psbase.CommitChanges()
         # Full refresh also invalidates .NET's managed ObjectSecurity cache.
         # Stay on this writable DC to avoid replication-dependent verification.
-        $gpoEntry.RefreshCache()
-        $rules = @($gpoEntry.ObjectSecurity.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+        $gpoEntry.psbase.RefreshCache()
+        $rules = @($gpoEntry.psbase.ObjectSecurity.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
         $results = @(foreach ($target in $targets) {
             $state = Get-MobileGpoUserPermission -Rules $rules -Sid $target.Sid.Value
             [pscustomobject]@{
@@ -1151,7 +1189,7 @@ Remove this definition's user access without the broader Force operation.
             throw "GPO permission verification failed on $($context.Server) for: $($failed.User -join ', '). Check the GPO ACL, including inherited/deny permissions."
         }
         Write-Host "[+] GPO $($context.Id) permissions verified on $($context.Server) ($($PSCmdlet.ParameterSetName))." -ForegroundColor Green
-    } finally { $gpoEntry.Dispose() }
+    } finally { $gpoEntry.psbase.Dispose() }
 
 }
 

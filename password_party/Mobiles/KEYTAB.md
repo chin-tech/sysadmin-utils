@@ -44,6 +44,21 @@ The agent may have a different RPM package name after rebranding; `adleave --ver
 
 ## Test the keytab without leaving the domain
 
+Generate a keytab independently on the domain-joined Windows controller:
+
+```powershell
+Import-Module .\MobileManager.psd1 -Force
+$keytab = New-KeytabBase64 -Verbose
+# Or select another account:
+# $keytab = New-KeytabBase64 -Principal 'deployer@EXAMPLE.COM' -Verbose
+$testPath = Join-Path $env:LOCALAPPDATA 'leave-test.keytab'
+[IO.File]::WriteAllBytes($testPath, [Convert]::FromBase64String($keytab))
+```
+
+This is credential generation only: it runs no deployment, password reset, GPO update or domain departure. It contacts AD/KDC and prompts securely for the password. Verbose output identifies the canonical principal, DC, KVNO and crypto type without printing the credential. This is not `-WhatIf`: it actually generates the file content needed for a test. Use `Get-Help New-KeytabBase64 -Full` for explicit DC/password/crypto parameters.
+
+Securely transfer the keytab to a location on Linux accessible only to the intended privileged operator/root (permissions 0600). Use the exact principal printed by the generator in the test below. Do not paste base64 content into logs. Remove the Windows file with `Remove-Item -LiteralPath $testPath` and clear the variable with `$keytab = $null` after the test. Protect/remove the Linux copy too.
+
 Run this interactively on a joined target with AD connectivity. Enter a root shell with `dzdo bash`; the remaining commands stay in that same shell. Substitute an existing protected keytab and the exact principal it contains. The temporary cache avoids replacing the shell's normal ticket cache.
 
 ```bash

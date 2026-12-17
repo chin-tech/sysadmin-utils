@@ -4,6 +4,53 @@ $root = Split-Path $PSScriptRoot -Parent
 $tokens=$null; $errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'MobileManager.psm1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors.Message -join "`n") }
+# CLR properties let the fixture reproduce ADSI member shadowing instead of masking it.
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+public sealed class GpoFixtureOptions { public int SecurityMasks { get; set; } }
+public sealed class GpoFixtureEntry : IDisposable {
+    public string Path { get; private set; }
+    public GpoFixtureOptions Options { get; private set; }
+    public Dictionary<string, object[]> Properties { get; private set; }
+    public object ObjectSecurity { get; set; }
+    public int Commits { get; private set; }
+    public int Refreshes { get; private set; }
+    public bool Disposed { get; private set; }
+    public Action OnCommit { get; set; }
+    public GpoFixtureEntry(string path) {
+        Path=path; Options=new GpoFixtureOptions(); Properties=new Dictionary<string, object[]>();
+        Properties.Add("defaultNamingContext",new object[] { "DC=example,DC=test" });
+    }
+    public void CommitChanges() { if(OnCommit!=null) OnCommit(); Commits++; }
+    public void RefreshCache() { Refreshes++; }
+    public void RefreshCache(string[] names) { Refreshes++; }
+    public void Dispose() { Disposed=true; }
+}
+'@
+# Run the real context initializer with only native directory construction/domain discovery replaced.
+$context=$ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-MobileGpoPermissionContext' },$false).Extent.Text
+$context=$context.Replace('[System.DirectoryServices.DirectoryEntry]::new("LDAP://$server/RootDSE")','(New-FixtureEntry "LDAP://$server/RootDSE")')
+$context=$context.Replace('[System.DirectoryServices.DirectoryEntry]::new("LDAP://$server/CN=$id,CN=Policies,CN=System,$namingContext")','(New-FixtureEntry "LDAP://$server/CN=$id,CN=Policies,CN=System,$namingContext")')
+$context=$context.Replace('[System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain().Name',"'example.test'")
+$contextModule=New-Module -ScriptBlock ([scriptblock]::Create($context))
+try {
+    & $contextModule {
+        $script:entries=[System.Collections.Generic.List[object]]::new()
+        function Get-MobileDomainController { 'dc.example.test' }
+        function New-FixtureEntry($Path) {
+            $entry=[GpoFixtureEntry]::new($Path)
+            $entry | Add-Member NoteProperty Options 'shadowed LDAP attribute' -Force
+            $script:entries.Add($entry)
+            $entry
+        }
+        $context=Get-MobileGpoPermissionContext ([guid]::Empty)
+        if($context.Entry.psbase.Options.SecurityMasks -ne 4 -or $context.Entry.Refreshes -ne 1 -or -not $script:entries[0].Disposed) {
+            throw 'GPO context failed to use native DACL options/refresh or dispose RootDSE'
+        }
+        $context.Entry.psbase.Dispose()
+    }
+} finally { Remove-Module $contextModule }
 $names=@('Set-MobileGpoPermission','Get-MobileGpoUserPermission')
 $source=$ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $names }, $false).Extent.Text
 $module=New-Module -ScriptBlock ([scriptblock]::Create($source -join "`n"))
@@ -38,14 +85,14 @@ try {
         function Reset-Fixture([array]$Rules=@()) {
             $script:InitialRules=$Rules
             $script:lookupFails=$false; $script:commitFails=$false; $script:discardWrites=$false
-            $script:entry=[pscustomobject]@{ ObjectSecurity=(New-Security $Rules); Commits=0; Refreshes=0; Disposed=$false }
-            $script:entry | Add-Member ScriptMethod CommitChanges {
+            $script:entry=[GpoFixtureEntry]::new('LDAP://fixture')
+            $script:entry.ObjectSecurity=New-Security $Rules
+            $script:entry.OnCommit=[Action]{
                 if ($script:commitFails) { throw 'Access denied saving DACL' }
-                $this.Commits++
-                if ($script:discardWrites) { $this.ObjectSecurity=New-Security $script:InitialRules }
+                if ($script:discardWrites) { $script:entry.psbase.ObjectSecurity=New-Security $script:InitialRules }
             }
-            $script:entry | Add-Member ScriptMethod RefreshCache { param($Properties) $this.Refreshes++ }
-            $script:entry | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+            $script:entry | Add-Member NoteProperty ObjectSecurity 'shadowed LDAP attribute' -Force
+
         }
         function Get-MobileGpoPermissionContext($GpoID) {
             [pscustomobject]@{ Entry=$script:entry; Id=$GpoID; Server='dc.example.test'; Domain='example.test' }
@@ -75,18 +122,18 @@ try {
         Reset-Fixture @($unrelated)
         Set-MobileGpoPermission fixture -Add -GpoID ([guid]::Empty)
         Assert ($script:entry.Commits -eq 1 -and $script:entry.Refreshes -eq 1 -and $script:entry.Disposed) 'Save/readback/disposal lifecycle was not completed'
-        Assert ($script:entry.ObjectSecurity.Rules.Count -eq 5) 'Add did not create both rights for each unique base username'
+        Assert ($script:entry.psbase.ObjectSecurity.Rules.Count -eq 5) 'Add did not create both rights for each unique base username'
         Set-MobileGpoPermission fixture -Add -GpoID ([guid]::Empty)
-        Assert ($script:entry.ObjectSecurity.Rules.Count -eq 5) 'Repeat add duplicated permissions'
+        Assert ($script:entry.psbase.ObjectSecurity.Rules.Count -eq 5) 'Repeat add duplicated permissions'
         Set-MobileGpoPermission fixture -Remove -GpoID ([guid]::Empty)
-        Assert (@($script:entry.ObjectSecurity.Rules | Where-Object { $_.IdentityReference.Value -eq $alice }).Count -eq 0) 'Definition user permissions were not removed'
-        Assert (@($script:entry.ObjectSecurity.Rules | Where-Object { $_.IdentityReference.Value -eq $admin }).Count -eq 2) 'Normal removal removed shared admin access'
-        Assert ($script:entry.ObjectSecurity.Rules.Contains($unrelated)) 'Normal operation changed unrelated read access'
+        Assert (@($script:entry.psbase.ObjectSecurity.Rules | Where-Object { $_.IdentityReference.Value -eq $alice }).Count -eq 0) 'Definition user permissions were not removed'
+        Assert (@($script:entry.psbase.ObjectSecurity.Rules | Where-Object { $_.IdentityReference.Value -eq $admin }).Count -eq 2) 'Normal removal removed shared admin access'
+        Assert ($script:entry.psbase.ObjectSecurity.Rules.Contains($unrelated)) 'Normal operation changed unrelated read access'
 
         Reset-Fixture
         $script:lookupFails=$true
         Assert-Rejected { Set-MobileGpoPermission fixture -Add } 'An unresolved user was silently skipped'
-        Assert ($script:entry.Commits -eq 0 -and $script:entry.ObjectSecurity.Rules.Count -eq 0 -and $script:entry.Disposed) 'Unresolved user allowed a partial DACL write'
+        Assert ($script:entry.Commits -eq 0 -and $script:entry.psbase.ObjectSecurity.Rules.Count -eq 0 -and $script:entry.Disposed) 'Unresolved user allowed a partial DACL write'
         Reset-Fixture
         $script:commitFails=$true
         Assert-Rejected { Set-MobileGpoPermission fixture -Add } 'A failed DACL save reported success'
@@ -111,7 +158,7 @@ try {
         $denied=New-Rule $alice 256 $apply 'Deny'
         Reset-Fixture @($system, $domainAdmin, $denied, (New-Rule $alice), (New-Rule $alice 256 $apply))
         Set-MobileGpoPermission fixture -Remove -Force
-        Assert ($script:entry.ObjectSecurity.Rules.Count -eq 3 -and $script:entry.ObjectSecurity.Rules.Contains($denied)) 'Force removed protected/deny ACEs or retained user allow ACEs'
-        'PASS: GPO add/repeat/remove, full Read+Apply validation, SID/save/readback failures, deny/inherited rules, unrelated entries, and protected Force entries.'
+        Assert ($script:entry.psbase.ObjectSecurity.Rules.Count -eq 3 -and $script:entry.psbase.ObjectSecurity.Rules.Contains($denied)) 'Force removed protected/deny ACEs or retained user allow ACEs'
+        'PASS: native DirectoryEntry member access despite shadowing, GPO add/repeat/remove, full Read+Apply validation, SID/save/readback failures, deny/inherited rules, unrelated entries, and protected Force entries.'
     }
 } finally { Remove-Module $module }
