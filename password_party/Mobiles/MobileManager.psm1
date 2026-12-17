@@ -770,7 +770,7 @@ function Get-DeploymentTaskSelection {
 }
 
 function Set-MobileConfig {
-<#
+    <#
 .SYNOPSIS
 Apply configuration overrides and recompute derived paths.
 .DESCRIPTION
@@ -882,11 +882,13 @@ function Get-MobileKeytabAccount([string]$DomainController, [string]$Principal) 
             # Principal validation in the resolver excludes LDAP filter metacharacters.
             $name, $realm = $Principal -split '@', 2
             $accountFilter = if ($realm -ieq $domain) { "(|(userPrincipalName=$Principal)(sAMAccountName=$name))" }
-                else { "(userPrincipalName=$Principal)" }
+            else { "(userPrincipalName=$Principal)" }
             $searcher.Filter = "(&(objectCategory=person)(objectClass=user)$accountFilter)"
+            $searcher.PropertiesToLoad.AddRange(@('sAMAccountName', 'objectClass', 'msDS-KeyVersionNumber'))
             $found = $searcher.FindAll()
             if ($found.Count -ne 1) { throw "Expected one domain account for '$Principal' on $DomainController; found $($found.Count)." }
             $entry = $found[0].GetDirectoryEntry()
+            [void]$entry.psbase.RefreshCache(@('sAMAccountName','objectClass','msDS-KeyVersionNumber'))
         } else {
             $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
             $sid = $identity.User
@@ -895,6 +897,7 @@ function Get-MobileKeytabAccount([string]$DomainController, [string]$Principal) 
             # ADSI SID binding requires hex bytes, without LDAP-filter backslashes.
             $sidHex = [BitConverter]::ToString($bytes).Replace('-', '')
             $entry = [System.DirectoryServices.DirectoryEntry]::new("LDAP://$DomainController/<SID=$sidHex>")
+            [void]$entry.psbase.RefreshCache(@('sAMAccountName','objectClass','msDS-KeyVersionNumber'))
         }
         $name = [string]$entry.psbase.Properties['sAMAccountName'][0]
         $classes = @($entry.psbase.Properties['objectClass'])
@@ -944,7 +947,7 @@ function Resolve-LinuxDisjoinKeytab([string]$Keytab, [string]$Principal) {
 }
 
 function New-KeytabBase64 {
-<#
+    <#
 .SYNOPSIS
 Generate a domain-user keytab without deploying or leaving the domain.
 .DESCRIPTION
@@ -991,7 +994,7 @@ Write captured content to a protected user-profile location for an authenticatio
         if (-not $SecurePassword -or $SecurePassword.Length -eq 0) { throw 'Domain password cannot be empty.' }
         if (-not ('MobileKerberos.Keytab' -as [type])) {
             Add-Type -Path (Join-Path $PSScriptRoot 'Support/KerberosKeytab.cs'),
-                (Join-Path $PSScriptRoot 'Support/KerberosKdc.cs') -ErrorAction Stop
+            (Join-Path $PSScriptRoot 'Support/KerberosKdc.cs') -ErrorAction Stop
         }
         $enctype = if ($Crypto -eq 'AES256-SHA1') { 18 } else { 17 }
         $keyInfo = Get-MobileKerberosKeyInfo -DomainController $DomainController -Principal $account.Principal -Enctype $enctype
@@ -1072,7 +1075,7 @@ function Get-MobileGpoUserPermission([array]$Rules, [string]$Sid) {
 }
 
 function Set-MobileGpoPermission {
-<#
+    <#
 .SYNOPSIS
 Grant or remove user read/apply access to the configured GPO.
 .DESCRIPTION
@@ -1132,21 +1135,21 @@ Remove this definition's user access without the broader Force operation.
         if ($Force) {
             # Force also verifies every affected SID, including users outside this mobile.
             $targets = @($rules | Where-Object {
-                $_.AccessControlType -eq 'Allow' -and
-                $_.IdentityReference.Value -notmatch '^S-1-5-(18|19|20|32-544)$|-(512|516|519)$'
-            } | ForEach-Object { $_.IdentityReference } | Sort-Object Value -Unique | ForEach-Object {
-                [pscustomobject]@{ User=$_.Value; Sid=$_ }
-            })
+                    $_.AccessControlType -eq 'Allow' -and
+                    $_.IdentityReference.Value -notmatch '^S-1-5-(18|19|20|32-544)$|-(512|516|519)$'
+                } | ForEach-Object { $_.IdentityReference } | Sort-Object Value -Unique | ForEach-Object {
+                    [pscustomobject]@{ User=$_.Value; Sid=$_ }
+                })
         } else {
             $mobileData = Get-MobileData -MobileName $MobileName
             $names = if ($Add) { $mobileData.AllUsers.BaseName } else { $mobileData.MobileUsers.UserName }
             # Resolve every target before changing anything. Lookup failures must not look like success.
             $targets = @(foreach ($name in ($names | Sort-Object -Unique)) {
-                if ([string]::IsNullOrWhiteSpace($name)) { throw 'GPO target username cannot be blank.' }
-                try { $sid = Resolve-MobileGpoUserSid -Domain $context.Domain -UserName $name }
-                catch { throw "Could not resolve domain user '$name': $($_.Exception.Message)" }
-                [pscustomobject]@{ User=$name; Sid=$sid }
-            })
+                    if ([string]::IsNullOrWhiteSpace($name)) { throw 'GPO target username cannot be blank.' }
+                    try { $sid = Resolve-MobileGpoUserSid -Domain $context.Domain -UserName $name }
+                    catch { throw "Could not resolve domain user '$name': $($_.Exception.Message)" }
+                    [pscustomobject]@{ User=$name; Sid=$sid }
+                })
             if (-not $targets.Count) { throw 'The mobile contains no domain users to update.' }
         }
 
@@ -1160,7 +1163,7 @@ Remove this definition's user access without the broader Force operation.
                 } elseif ($sid -notin @($targets.Sid.Value)) { continue }
                 $read = $rule.ObjectType -eq [guid]::Empty -and ([int]$rule.ActiveDirectoryRights -band $readRightsMask) -ne 0
                 $apply = ([int]$rule.ActiveDirectoryRights -band $applyRightsMask) -ne 0 -and
-                    $rule.ObjectType -in @([guid]::Empty, $applyGpoGuid)
+                $rule.ObjectType -in @([guid]::Empty, $applyGpoGuid)
                 if ($read -or $apply) { $secDesc.RemoveAccessRuleSpecific($rule) | Out-Null }
             }
         } else {
@@ -1177,12 +1180,12 @@ Remove this definition's user access without the broader Force operation.
         $gpoEntry.psbase.RefreshCache()
         $rules = @($gpoEntry.psbase.ObjectSecurity.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
         $results = @(foreach ($target in $targets) {
-            $state = Get-MobileGpoUserPermission -Rules $rules -Sid $target.Sid.Value
-            [pscustomobject]@{
-                User=$target.User; SID=$target.Sid.Value; Read=$state.Read; Apply=$state.Apply; Denied=$state.Denied
-                Success=if ($Add) { $state.Read -and $state.Apply } else { -not $state.HasAllow }
-            }
-        })
+                $state = Get-MobileGpoUserPermission -Rules $rules -Sid $target.Sid.Value
+                [pscustomobject]@{
+                    User=$target.User; SID=$target.Sid.Value; Read=$state.Read; Apply=$state.Apply; Denied=$state.Denied
+                    Success=if ($Add) { $state.Read -and $state.Apply } else { -not $state.HasAllow }
+                }
+            })
         $results | Format-Table -AutoSize | Out-Host
         $failed = @($results | Where-Object { -not $_.Success })
         if ($failed.Count) {
@@ -1226,7 +1229,7 @@ function Assert-MobileEnvironment([switch]$Linux) {
 #region Mobile definitions
 
 function Get-MobileData {
-<#
+    <#
 .SYNOPSIS
 Read mobile definitions and expand configured account roles.
 .DESCRIPTION
@@ -1403,7 +1406,7 @@ Inspect hosts and definition users without displaying expanded credential fields
 }
 
 function Write-MobileFile {
-<#
+    <#
 .SYNOPSIS
 Write or replace a mobile definition from an object.
 .DESCRIPTION
@@ -1461,7 +1464,7 @@ Write a definition programmatically. Review the name before replacing an existin
 }
 
 function Remove-MobileDeployment {
-<#
+    <#
 .SYNOPSIS
 Delete a saved mobile definition after finalizing the deployment.
 .DESCRIPTION
@@ -1528,7 +1531,7 @@ function Get-MobileDefaultUsers([string]$Path) {
 }
 
 function Add-MobileAdmins {
-<#
+    <#
 .SYNOPSIS
 Interactively add or update the shared default-admin list.
 .DESCRIPTION
@@ -1568,11 +1571,11 @@ Review the shared defaults, then add/update users with the AD lookup and role pi
         $existing = @($defaults | Where-Object UserName -eq $user.UserName)
         if ($existing.Count -gt 1) { throw "Default user '$($user.UserName)' appears more than once; resolve those duplicates before editing." }
         $path = if ($existing) { $existing[0].SourcePath }
-            elseif (Test-Path -LiteralPath $DefaultUsersPath -PathType Leaf) { $DefaultUsersPath }
-            else { Join-Path $DefaultUsersPath 'admins.csv' }
+        elseif (Test-Path -LiteralPath $DefaultUsersPath -PathType Leaf) { $DefaultUsersPath }
+        else { Join-Path $DefaultUsersPath 'admins.csv' }
         $rows = @($defaults | Where-Object { $_.SourcePath -eq $path -and $_.UserName -ne $user.UserName } | ForEach-Object {
-            [pscustomobject]@{ username=$_.UserName; groups=($_.Groups -join ';'); fullname=$_.Name }
-        })
+                [pscustomobject]@{ username=$_.UserName; groups=($_.Groups -join ';'); fullname=$_.Name }
+            })
         $rows += [pscustomobject]@{ username=$user.UserName; groups=$role.Role; fullname=$user.FullName }
         $directory = Split-Path -Parent $path
         if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop | Out-Null }
@@ -1583,7 +1586,7 @@ Review the shared defaults, then add/update users with the AD lookup and role pi
 }
 
 function New-MobileDeployment {
-<#
+    <#
 .SYNOPSIS
 Interactively create a mobile definition.
 .DESCRIPTION
@@ -1824,7 +1827,7 @@ function Format-MobileRunEvent {
 }
 
 function Show-MobileRunLog {
-<#
+    <#
 .SYNOPSIS
 Display a readable deployment or scan audit log.
 .DESCRIPTION
@@ -2222,9 +2225,9 @@ function New-WindowsPostTask-Smb {
         try {
             # Use the pre-deployment snapshot, even if DHCP is unavailable at this boot.
             $mask = ((0..3 | ForEach-Object {
-                $bits = [Math]::Min(8, [Math]::Max(0, $smbNetwork.PrefixLength - 8 * $_))
-                [string](256 - [Math]::Pow(2, 8 - $bits))
-            }) -join '.')
+                        $bits = [Math]::Min(8, [Math]::Max(0, $smbNetwork.PrefixLength - 8 * $_))
+                        [string](256 - [Math]::Pow(2, 8 - $bits))
+                    }) -join '.')
             $gateway = if ($smbNetwork.Gateway) { $smbNetwork.Gateway } else { 'none' }
             netsh interface ipv4 set address "name=$($smbNetwork.InterfaceIndex)" source=static "address=$($smbNetwork.IP)" "mask=$mask" "gateway=$gateway" store=persistent | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Static IPv4 configuration failed.' }
@@ -3379,7 +3382,7 @@ function Get-WindowsInformationBlock {
                     "CurrentMinorVersionNumber"
                     "CurrentBuild"
                     "UBR"
-                    )
+                )
                 
                 $kernelString = ($keys | % { "$($osInfo.$_)"}) -join '.'
 
@@ -4033,7 +4036,7 @@ function Get-MobileScanEvidence([string]$Platform, $Observation, $Options) {
 }
 
 function Invoke-MobileScan {
-<#
+    <#
 .SYNOPSIS
 Start eligible AV scans or report running/latest scan results.
 .DESCRIPTION
@@ -4441,7 +4444,7 @@ function Format-DeploymentResults {
 }
 
 function Get-MobileOverview {
-<#
+    <#
 .SYNOPSIS
 Display a mobile overview or query host telemetry.
 .DESCRIPTION
@@ -4612,7 +4615,7 @@ function ConvertFrom-LinuxDeploymentResult([array]$Results) {
 }
 
 function Register-MobileDeployment {
-<#
+    <#
 .SYNOPSIS
 Prepare a mobile for check-out, optionally leaving the domain.
 .DESCRIPTION
@@ -4724,10 +4727,10 @@ Supply an existing keytab rather than generating one. Validate the Centrify work
         if (@($mobileData.Windows).Count -gt 0) {
             if ($smbCredential) {
                 $rawWindows = @(foreach ($network in $smbNetworks) {
-                    $windowsPayload.SmbCredential = $smbCredential
-                    $windowsPayload.TaskData = @(Get-TaskData -hasLinux:($mobileData.Linux.Count -gt 0) -SmbNetwork $network -SmbUserName $smbCredential.UserName)
-                    Invoke-Command -ComputerName $network.HostName -ScriptBlock $script:WindowsDeployBlock -ArgumentList $windowsPayload -ErrorVariable +winErrors -ErrorAction SilentlyContinue
-                })
+                        $windowsPayload.SmbCredential = $smbCredential
+                        $windowsPayload.TaskData = @(Get-TaskData -hasLinux:($mobileData.Linux.Count -gt 0) -SmbNetwork $network -SmbUserName $smbCredential.UserName)
+                        Invoke-Command -ComputerName $network.HostName -ScriptBlock $script:WindowsDeployBlock -ArgumentList $windowsPayload -ErrorVariable +winErrors -ErrorAction SilentlyContinue
+                    })
             } else {
                 $rawWindows = Invoke-Command `
                     -ComputerName $mobileData.Windows `
@@ -4776,7 +4779,7 @@ Supply an existing keytab rather than generating one. Validate the Centrify work
 }
 
 function Unregister-Deployment {
-<#
+    <#
 .SYNOPSIS
 Run mobile check-in hooks and cleanup.
 .DESCRIPTION
