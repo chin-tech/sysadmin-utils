@@ -27,6 +27,7 @@
         'UnRegister-Deployment',
         'Remove-MobileDeployment',
         'Add-MobileAdmins',
+        'Remove-MobileAdmins',
         'New-MobileDeployment'
         'Write-MobileFile'
         'Set-MobileConfig'

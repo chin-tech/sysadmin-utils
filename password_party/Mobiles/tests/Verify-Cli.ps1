@@ -11,7 +11,7 @@ try {
     $source = @'
 function Set-MobileConfig { param($Overrides) $script:configuration = $Overrides }
 '@
-    foreach ($name in @('Get-MobileOverview','Invoke-MobileScan','Register-MobileDeployment','Unregister-Deployment','Set-MobileGpoPermission','New-MobileDeployment','Remove-MobileDeployment','Add-MobileAdmins')) {
+    foreach ($name in @('Get-MobileOverview','Invoke-MobileScan','Register-MobileDeployment','Unregister-Deployment','Set-MobileGpoPermission','New-MobileDeployment','Remove-MobileDeployment','Add-MobileAdmins','Remove-MobileAdmins')) {
         $source += "`nfunction $name {" + @'
     [CmdletBinding()]
     param([string]$MobileName, [switch]$Full, [switch]$Archive, [switch]$Disjoin,
@@ -40,7 +40,7 @@ function Set-MobileConfig { param($Overrides) $script:configuration = $Overrides
         Assert (-not (Compare-Object @($Expected | Sort-Object) @($actual | Sort-Object))) "Unexpected completion for '$Arguments': $($actual -join ', ')"
     }
     # Exercise discovery before the first invocation: no module/config/site work is needed.
-    Assert-Completion '-' @('-Help','-Info','-RegisterDeployment','-UnRegisterDeployment','-Scan','-New','-AddAdmins','-GPO','-Remove','-Name','-Full')
+    Assert-Completion '-' @('-Help','-Info','-RegisterDeployment','-UnRegisterDeployment','-Scan','-New','-AddAdmins','-RemoveAdmins','-GPO','-Remove','-Name','-Full')
     Assert-Completion '-Scan fixture -' @('-Rescan','-Force')
     Assert-Completion '-RegisterDeployment fixture -' @('-SmbHost','-Disjoin','-LinuxDisjoinKeytab','-DomainPrincipal')
     Assert-Completion '-UnRegisterDeployment fixture -' @('-Archive')
@@ -48,6 +48,7 @@ function Set-MobileConfig { param($Overrides) $script:configuration = $Overrides
     Assert-Completion '-GPO fixture -' @('-Add','-Remove','-Force')
     Assert-Completion '-Remove fixture -' @('-GPO','-WhatIf')
     Assert (@(Get-ParameterCompletion '-AddAdmins -').Count -eq 0) 'AddAdmins offered unrelated flags'
+    Assert (@(Get-ParameterCompletion '-RemoveAdmins -').Count -eq 0) 'RemoveAdmins offered unrelated flags'
     Assert (@(Get-ParameterCompletion '-New -').Count -eq 0) 'New offered unrelated parameters'
     Assert (-not (Get-Module MobileManager)) 'Tab completion imported the deployment module'
 
@@ -103,6 +104,12 @@ function Set-MobileConfig { param($Overrides) $script:configuration = $Overrides
     Assert ($null -eq (& $cli -AddAdmins:$false)) 'False AddAdmins switch started editing'
     Assert-Rejected @{ AddAdmins=$true; Name='fixture' }
     Assert-Rejected @{ AddAdmins=$true; Archive=$true }
+    Assert ((& $cli -RemoveAdmins).Command -eq 'Remove-MobileAdmins') 'Shared-admin removal was not dispatched'
+    Assert ($null -eq (& $cli -RemoveAdmins:$false)) 'False RemoveAdmins switch started editing'
+    Assert-Rejected @{ RemoveAdmins=$true; Name='fixture' }
+    Assert-Rejected @{ RemoveAdmins=$true; Archive=$true }
+    Assert-Rejected @{ RemoveAdmins=$true; AddAdmins=$true }
+    Assert-Rejected @{ RemoveAdmins=$true; Remove=$true }
     Assert ((& $cli -New).Command -eq 'New-MobileDeployment') 'New mobile dispatch changed'
     Assert-Rejected @{ Initialize=$true }
 

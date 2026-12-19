@@ -62,11 +62,18 @@ try {
 
 if ($env:OS -ne 'Windows_NT' -and (Get-Command klist -ErrorAction SilentlyContinue)) {
     $path=Join-Path ([IO.Path]::GetTempPath()) ('mobile-rfc-keytab-' + [guid]::NewGuid().ToString('N'))
+    $secret=ConvertTo-SecureString 'PUBLIC-FIXTURE-ONLY' -AsPlainText -Force
     try {
+        # A single-component user principal exposes file(1)'s fixed two-component magic rule.
+        # MIT klist must read the actual KVNO/timestamp/enctype, not file's shifted fields.
+        $result=[MobileKerberos.Keytab]::CreateBase64($secret,'Administrator@WIN.CHIN-TECH.ORG',1,18,'WIN.CHIN-TECH.ORGAdministrator',4096)
+        $entry=Read-Keytab $result
+        $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        Assert ($entry.Kvno -eq 1 -and [Math]::Abs($entry.Timestamp-$now) -le 10) 'Single-component keytab has an incorrect KVNO or creation timestamp'
         [IO.File]::WriteAllBytes($path,[Convert]::FromBase64String($result))
-        $listing=(& klist -k -e $path) -join "`n"
-        Assert ($LASTEXITCODE -eq 0 -and $listing.Contains('fixture@EXAMPLE.COM')) 'MIT klist could not read the generated FILE keytab'
-    } finally { Remove-Item $path -Force }
+        $listing=(& klist -k -t -e $path) -join "`n"
+        Assert ($LASTEXITCODE -eq 0 -and $listing -match '(?m)^\s*1\s+.*Administrator@WIN\.CHIN-TECH\.ORG.*aes256-cts-hmac-sha1-96') 'MIT klist did not read KVNO 1, the user principal and AES256 enctype'
+    } finally { $secret.Dispose(); Remove-Item $path -Force }
 }
 
 # Independent DER fixture writer: enough to make KRB-ERROR / ETYPE-INFO2 responses.

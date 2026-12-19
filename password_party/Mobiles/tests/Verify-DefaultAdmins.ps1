@@ -6,7 +6,7 @@ New-Item -ItemType Directory $fixture | Out-Null
 $tokens=$null; $errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'MobileManager.psm1'),[ref]$tokens,[ref]$errors)
 if($errors.Count){throw ($errors.Message -join '; ')}
-$names=@('Add-MobileAdmins','Get-MobileDefaultUsers','Resolve-MobileUserInput','Get-MobileData','Set-Groups','Resolve-GroupType')
+$names=@('Add-MobileAdmins','Remove-MobileAdmins','Write-MobileDefaultUsers','Get-MobileDefaultUsers','Resolve-MobileUserInput','Get-MobileData','Set-Groups','Resolve-GroupType')
 $parts=$ast.EndBlock.Statements | Where-Object {
     ($_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $names) -or
     ($_ -is [System.Management.Automation.Language.TypeDefinitionAst] -and $_.Name -in @('GroupType','LinuxAccountType')) -or
@@ -81,7 +81,57 @@ try {
         $failed=$false
         try{Edit-Fixture $defaults Admin @('alice')}catch{$failed=$_.Exception.Message -like '*appears more than once*'}
         Assert $failed 'Duplicate defaults were silently replaced'
-        'PASS: shared admin add/update, role restrictions, CSV compatibility/quoting, cancellation, relative paths and propagation to all mobiles.'
+        # Removal selects saved usernames only: no AD lookup or mobile/endpoint operations.
+        $lookup=(Get-Command Find-ADUserMatch).ScriptBlock
+        function Find-ADUserMatch { throw 'Removal unexpectedly queried AD' }
+        function Show-TerminalMultiPicker { param($Title,$Options,$SelectedOptions)
+            $script:removePickerCalls++
+            $script:offered=@($Options)
+            Assert (-not $SelectedOptions.Count) 'Removal preselected users'
+            $script:removeNames
+        }
+        $removePath=Join-Path $fixture 'remove-defaults'
+        $script:removeNames=@(); $script:removePickerCalls=0
+        Remove-MobileAdmins -DefaultUsersPath $removePath
+        Assert (-not (Test-Path $removePath) -and $script:removePickerCalls -eq 0) 'Removing from a missing list created files or prompted'
+        New-Item -ItemType Directory $removePath | Out-Null
+        Remove-MobileAdmins -DefaultUsersPath $removePath
+        Assert ($script:removePickerCalls -eq 0) 'Empty directory prompted for removal'
+        $a=Join-Path $removePath 'a.csv'; $b=Join-Path $removePath 'b.csv'; $other=Join-Path $removePath 'other.csv'
+        'username,groups,name', 'alice,admin,Admin Alice', 'bob,isso,Bob', 'alice,local,"Doe, ""Local"""' | Set-Content $a
+        'username,groups,fullname', 'ALICE,ISSO,Duplicate Admin', 'legacy,adm,Legacy' | Set-Content $b
+        'username,groups,name', 'observer,local,Observer' | Set-Content $other
+        $beforeA=[IO.File]::ReadAllText($a); $beforeB=[IO.File]::ReadAllText($b); $beforeOther=[IO.File]::ReadAllText($other)
+        Remove-MobileAdmins -DefaultUsersPath $removePath
+        Assert (($script:offered -join ',') -eq 'alice,bob,legacy') 'Removal did not limit the picker to unique Admin/ISSO usernames or missed a role alias'
+        Assert ([IO.File]::ReadAllText($a) -ceq $beforeA -and [IO.File]::ReadAllText($b) -ceq $beforeB) 'Cancellation rewrote the CSVs'
+        $script:removeNames=@('unknown'); $failed=$false
+        try { Remove-MobileAdmins -DefaultUsersPath $removePath } catch { $failed=$true }
+        Assert ($failed -and [IO.File]::ReadAllText($a) -ceq $beforeA) 'Unknown selection modified the shared list'
+        $script:removeNames=@('alice')
+        Push-Location $fixture
+        try { Remove-MobileAdmins -DefaultUsersPath 'remove-defaults' } finally { Pop-Location }
+        $users=@(Get-MobileDefaultUsers $removePath)
+        Assert ($users.Count -eq 4 -and @($users | Where-Object { $_.UserName -ieq 'alice' }).Count -eq 1) 'Removal retained a duplicate admin or deleted the non-admin row'
+        Assert (($users | Where-Object UserName -eq alice).Name -eq 'Doe, "Local"') 'Removal broke CSV quoting or legacy name preservation'
+        Assert ([IO.File]::ReadAllText($other) -ceq $beforeOther) 'Removal rewrote an unrelated file'
+        $script:removeNames=@('bob','legacy')
+        Remove-MobileAdmins -DefaultUsersPath $removePath
+        Assert ((Test-Path $b -PathType Leaf) -and @(Import-Csv $b).Count -eq 0 -and (Get-Content $b -First 1) -like '*username*groups*fullname*') 'Removing the final entry did not retain a usable header-only CSV'
+        foreach($mobile in @('one','two')) {
+            $data=Get-MobileData $mobile -mobileEntriesPath $entries -defaultUserpath $removePath -fallbackPass fixture
+            Assert ('alice.isso' -notin $data.AllUsers.Name -and 'alice.admin' -notin $data.AllUsers.Name -and 'alice.local' -in $data.AllUsers.Name -and 'traveler.local' -in $data.AllUsers.Name) 'Shared removal did not propagate correctly to every mobile'
+        }
+        $script:removeNames=@('singleadmin','retained')
+        Remove-MobileAdmins -DefaultUsersPath $single
+        Assert ((Test-Path $single -PathType Leaf) -and @(Get-MobileDefaultUsers $single).Count -eq 0) 'Single-file removal failed or deleted the configured file'
+        $calls=$script:removePickerCalls
+        Remove-MobileAdmins -DefaultUsersPath $single
+        Assert ($script:removePickerCalls -eq $calls) 'Header-only file prompted for removal'
+        Set-Item Function:Find-ADUserMatch $lookup
+        Edit-Fixture $single Admin @('readded','')
+        Assert ((Get-MobileDefaultUsers $single).UserName -eq 'readded') 'AddAdmins could not reuse an emptied defaults file'
+        'PASS: shared admin add/update/remove, bulk/duplicate removal, no AD lookup, role restrictions, CSV compatibility/quoting, cancellation, empty-file reuse, relative paths and propagation to all mobiles.'
     } $fixture
 } finally {
     Remove-Module $module -ErrorAction SilentlyContinue

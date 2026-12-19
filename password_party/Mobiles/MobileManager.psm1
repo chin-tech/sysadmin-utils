@@ -1530,6 +1530,16 @@ function Get-MobileDefaultUsers([string]$Path) {
     }
 }
 
+function Write-MobileDefaultUsers([string]$Path, [array]$Users) {
+    $rows = @($Users | ForEach-Object {
+        [pscustomobject]@{ username=$_.UserName; groups=($_.Groups -join ';'); fullname=$_.Name }
+    })
+    $directory = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop | Out-Null }
+    if ($rows.Count) { $rows | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8 -ErrorAction Stop }
+    else { '"username","groups","fullname"' | Set-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop }
+}
+
 function Add-MobileAdmins {
     <#
 .SYNOPSIS
@@ -1573,15 +1583,54 @@ Review the shared defaults, then add/update users with the AD lookup and role pi
         $path = if ($existing) { $existing[0].SourcePath }
         elseif (Test-Path -LiteralPath $DefaultUsersPath -PathType Leaf) { $DefaultUsersPath }
         else { Join-Path $DefaultUsersPath 'admins.csv' }
-        $rows = @($defaults | Where-Object { $_.SourcePath -eq $path -and $_.UserName -ne $user.UserName } | ForEach-Object {
-                [pscustomobject]@{ username=$_.UserName; groups=($_.Groups -join ';'); fullname=$_.Name }
-            })
-        $rows += [pscustomobject]@{ username=$user.UserName; groups=$role.Role; fullname=$user.FullName }
-        $directory = Split-Path -Parent $path
-        if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop | Out-Null }
-        $rows | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+        $rows = @($defaults | Where-Object { $_.SourcePath -eq $path -and $_.UserName -ne $user.UserName })
+        $rows += [pscustomobject]@{ UserName=$user.UserName; Groups=@($role.Role); Name=$user.FullName }
+        Write-MobileDefaultUsers -Path $path -Users $rows
         Write-Host "[+] Saved default $($role.Role): $($user.UserName) -> $path" -ForegroundColor Green
         $defaults = @(Get-MobileDefaultUsers $DefaultUsersPath)
+    }
+}
+
+function Remove-MobileAdmins {
+<#
+.SYNOPSIS
+Interactively remove users from the shared default-admin list.
+.DESCRIPTION
+Select one or more existing Admin/ISSO users with the terminal checklist and press
+Enter to remove them. Escape or an empty selection changes nothing. All matching
+admin entries are removed across the configured CSV files, including duplicates.
+Other users and non-admin rows are retained; empty files keep their CSV header.
+This changes the defaults used by subsequent mobile reads/deployments. It does not
+change mobile definitions, GPO permissions or accounts already deployed to hosts.
+No AD lookup is required.
+.PARAMETER DefaultUsersPath
+Shared CSV file or directory, defaulting to mobileDefaultUsers in configuration.
+.EXAMPLE
+Remove-MobileAdmins
+Choose shared default admins to remove. Space toggles selection; Enter confirms.
+#>
+    [CmdletBinding()]
+    param([ValidateNotNullOrEmpty()][string]$DefaultUsersPath = $script:Config.mobileDefaultUsers)
+
+    $DefaultUsersPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DefaultUsersPath)
+    if (-not (Test-Path -LiteralPath $DefaultUsersPath)) {
+        Write-Host '[+] No shared default admins to remove.'
+        return
+    }
+    $defaults = @(Get-MobileDefaultUsers $DefaultUsersPath)
+    $admins = @($defaults | Where-Object {
+        @($_.Groups | Where-Object { (Resolve-GroupType $_) -in @([GroupType]::Admin, [GroupType]::ISSO) }).Count -gt 0
+    })
+    if (-not $admins.Count) { Write-Host '[+] No shared default admins to remove.'; return }
+    $names = @($admins.UserName | Sort-Object -Unique)
+    $selected = @(Show-TerminalMultiPicker -Title 'Select shared default admins to remove' -Options $names)
+    if (-not $selected.Count) { return }
+    if (@($selected | Where-Object { $_ -notin $names }).Count) { throw 'Select an existing shared default admin.' }
+    $removed = @($admins | Where-Object { $_.UserName -in $selected })
+    foreach ($path in ($removed.SourcePath | Sort-Object -Unique)) {
+        $remaining = @($defaults | Where-Object { $_.SourcePath -eq $path -and $_ -notin $removed })
+        Write-MobileDefaultUsers -Path $path -Users $remaining
+        Write-Host "[+] Removed shared defaults: $(($removed | Where-Object SourcePath -eq $path).UserName -join ', ') -> $path" -ForegroundColor Green
     }
 }
 

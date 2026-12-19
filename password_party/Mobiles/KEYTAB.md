@@ -44,6 +44,17 @@ The agent may have a different RPM package name after rebranding; `adleave --ver
 
 ## Test the keytab without leaving the domain
 
+Inspect keytab metadata with the installed Kerberos parser, not `file`:
+
+```bash
+/usr/share/centrifydc/kerberos/bin/klist -k -t -e /secure/path/leave.keytab
+# Or MIT klist, if installed:
+klist -k -t -e /secure/path/leave.keytab
+```
+
+`file` can recognize a keytab but misread its fields. The [upstream file magic rule](https://github.com/file/file/blob/master/magic/Magdir/kerberos) assumes two principal components; a user principal such as `Administrator@WIN.CHIN-TECH.ORG` has one. It then consumes the following fields at the wrong offsets, displaying a trailing slash, an incorrect type/date, and the AES256 enctype 18 as the KVNO. This was reproduced with a generated KVNO-1 test keytab that MIT klist parsed correctly. Do not alter the keytab layout to match that output. `klist` checks structure/metadata; `kinit` below tests authentication. The entry timestamp records generation time, not password age or ticket expiration.
+
+
 Generate a keytab independently on the domain-joined Windows controller:
 
 ```powershell
